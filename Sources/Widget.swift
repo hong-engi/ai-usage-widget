@@ -10,9 +10,12 @@ struct Quota: Decodable {
 
     var resetDate: Date? { reset.map(Date.init(timeIntervalSince1970:)) }
     var isExpired: Bool { resetDate.map { $0 <= .now } ?? false }
-    var isWeeklyDepleted: Bool {
-        (title == "주간" || title.hasSuffix(" · 주간")) && percent == 0 && !isExpired
+    var displayOrder: Int {
+        if title == "주간" || title.hasSuffix(" · 주간") { return 0 }
+        if title == "5시간" || title.hasSuffix(" · 5시간") { return 1 }
+        return 2
     }
+    var isWeeklyDepleted: Bool { displayOrder == 0 && percent == 0 && !isExpired }
 
     var value: String {
         if isExpired { return "갱신 대기" }
@@ -334,7 +337,8 @@ struct DesktopWidget: View {
 
     private func displayWindows(_ reading: Reading?, provider: Provider) -> [Quota] {
         let windows = reading?.windows ?? []
-        return provider.id == "agy" ? antigravityWindows(windows) : windows
+        let visible = provider.id == "agy" ? antigravityWindows(windows) : windows
+        return visible.sorted { $0.displayOrder < $1.displayOrder }
     }
 
     private func isDepleted(_ provider: Provider, number: Int) -> Bool {
