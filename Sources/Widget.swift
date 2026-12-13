@@ -84,6 +84,34 @@ final class UsageModel: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var error: String?
+    private var accountEditor: NSWindow?
+
+    func showAccountEditor(account: String, identity: AccountIdentity, save: @escaping (AccountIdentity) -> Void) {
+        if let accountEditor, accountEditor.isVisible {
+            NSApp.activate()
+            accountEditor.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let size = NSSize(width: 385, height: 150)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "\(account) 계정 정보"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: AccountEditorView(
+            identity: identity,
+            cancel: { [weak window] in window?.close() },
+            save: { [weak window] identity in
+                save(identity)
+                window?.close()
+            }
+        ))
+        window.setContentSize(size)
+        window.center()
+        accountEditor = window
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
 
     func refresh() {
         guard !refreshing else { return }
@@ -129,6 +157,48 @@ final class UsageModel: ObservableObject {
 struct AccountIdentity: Codable {
     var name: String
     var email: String
+}
+
+private struct AccountEditorView: View {
+    @State var identity: AccountIdentity
+    let cancel: () -> Void
+    let save: (AccountIdentity) -> Void
+    @FocusState private var nameFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("표시 이름")
+                    TextField("표시 이름", text: $identity.name)
+                        .labelsHidden()
+                        .focused($nameFocused)
+                }
+                GridRow {
+                    Text("이메일")
+                    TextField("이메일", text: $identity.email)
+                        .labelsHidden()
+                }
+            }
+            HStack {
+                Spacer()
+                Button("취소", action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("저장", action: saveIdentity)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 385, height: 150)
+        .onAppear { nameFocused = true }
+    }
+
+    private func saveIdentity() {
+        save(AccountIdentity(
+            name: identity.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            email: identity.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        ))
+    }
 }
 
 struct DesktopWidget: View {
@@ -315,40 +385,13 @@ struct DesktopWidget: View {
     }
 
     private func editIdentity(_ key: String, account: String) {
-        let current = accountIdentity(key)
-        let alert = NSAlert()
-        alert.messageText = "\(account) 계정 정보"
-        alert.addButton(withTitle: "저장")
-        alert.addButton(withTitle: "취소")
-
-        let nameField = NSTextField(string: current.name)
-        nameField.placeholderString = "표시 이름"
-        nameField.toolTip = "표시 이름"
-        nameField.setAccessibilityLabel("표시 이름")
-        let emailField = NSTextField(string: current.email)
-        emailField.placeholderString = "이메일"
-        emailField.toolTip = "이메일"
-        emailField.setAccessibilityLabel("이메일")
-
-        let fields = NSStackView(views: [nameField, emailField])
-        fields.orientation = .vertical
-        fields.spacing = 8
-        fields.alignment = .leading
-        for field in [nameField, emailField] {
-            field.widthAnchor.constraint(equalToConstant: 270).isActive = true
-        }
-        alert.accessoryView = fields
-        alert.window.initialFirstResponder = nameField
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        var updated = identities
-        updated[key] = AccountIdentity(
-            name: nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            email: emailField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-        if let encoded = try? JSONEncoder().encode(updated) {
-            storedIdentities = encoded
+        let storage = $storedIdentities
+        model.showAccountEditor(account: account, identity: accountIdentity(key)) { edited in
+            var updated = (try? JSONDecoder().decode([String: AccountIdentity].self, from: storage.wrappedValue)) ?? [:]
+            updated[key] = edited
+            if let encoded = try? JSONEncoder().encode(updated) {
+                storage.wrappedValue = encoded
+            }
         }
     }
 
