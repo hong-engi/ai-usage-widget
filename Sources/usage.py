@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import re
 import shlex
 import signal
 import subprocess
@@ -47,7 +48,25 @@ def reading(windows, observed=None, source=None):
         return dict(status='no_data')
     return dict(status='ok', windows=windows, observed=observed or time.time(), source=source)
 
-def claude(folder):
+def account_identity(email, name=''):
+    if not isinstance(email, str) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email.strip()):
+        return None
+    return {'email': email.strip(), 'name': name.strip() if isinstance(name, str) else ''}
+
+def profile_json(path):
+    try:
+        value = bounded_json(path)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+def claude_identity(config_path, organization):
+    account = profile_json(config_path).get('oauthAccount')
+    if not isinstance(account, dict) or not organization or account.get('organizationUuid') != organization:
+        return None
+    return account_identity(account.get('emailAddress'), account.get('displayName'))
+
+def claude(folder, config_path):
     try:
         samples = bounded_json(folder / 'plan-usage-history.json')['samples']
         row = max((item for item in samples if isinstance(item, dict)
@@ -60,7 +79,8 @@ def claude(folder):
             used = numeric(row['u'].get(field), 0, 100)
             if used is not None:
                 windows.append(quota(name, 100 - used))
-        return reading(windows, row['t'] / 1000, 'Claude Desktop')
+        result = reading(windows, row['t'] / 1000, 'Claude Desktop')
+        return dict(result, identity=claude_identity(config_path, row.get('org')))
     except (OSError, ValueError, KeyError, TypeError):
         return dict(status='claude_cache')
 
@@ -111,6 +131,7 @@ def codex_rpc(exe, profile, cwd):
             'clientInfo': {'name': 'desktop_quota_widget', 'title': 'Desktop Quota Widget', 'version': '1.0'}}},
         {'method': 'initialized', 'params': {}},
         {'id': 1, 'method': 'account/rateLimits/read'},
+        {'id': 2, 'method': 'account/read', 'params': {'refreshToken': False}},
     ]
     with subprocess.Popen([exe, 'app-server', '--listen', 'stdio://'], env=env, cwd=cwd,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -122,6 +143,7 @@ def codex_rpc(exe, profile, cwd):
         try:
             send(messages[0])
             pending = b''
+            responses = {}
             deadline = time.monotonic() + 18
             total = 0
             while time.monotonic() < deadline:
@@ -144,11 +166,14 @@ def codex_rpc(exe, profile, cwd):
                     if reply.get('id') == 0 and reply.get('result') is not None:
                         send(messages[1])
                         send(messages[2])
-                    elif reply.get('id') == 1:
-                        return reply.get('result')
+                        send(messages[3])
+                    elif reply.get('id') in (1, 2):
+                        responses[reply['id']] = reply.get('result')
+                        if len(responses) == 2:
+                            return responses
                     elif reply.get('id') == 0 and reply.get('error'):
-                        return None
-            return None
+                        break
+            return responses
         finally:
             terminate(process)
 
@@ -201,8 +226,13 @@ def codex(number, cwd):
             exe = CODEX_APP / 'bin/codex'
         if not exe.is_file():
             return dict(status='codex_install')
-        windows = codex_windows(codex_rpc(exe, profile, cwd))
-        return reading(windows, source='Codex') if windows else dict(status='codex_offline')
+        responses = codex_rpc(exe, profile, cwd)
+        windows = codex_windows(responses.get(1))
+        account = (responses.get(2) or {}).get('account')
+        identity = (account_identity(account.get('email'), account.get('name'))
+                    if isinstance(account, dict) and account.get('type') == 'chatgpt' else None)
+        result = reading(windows, source='Codex') if windows else dict(status='codex_offline')
+        return dict(result, identity=identity)
     except (OSError, ValueError, subprocess.SubprocessError):
         return dict(status='codex_offline')
 
@@ -243,6 +273,12 @@ def agy_windows(report):
     return windows
 
 def antigravity(number, cwd):
+    desktop = SUPPORT_DIR / 'Antigravity' if number == 1 else HOME_DIR / 'AntigravityProfiles' / str(number) / 'data'
+    profile = profile_json(desktop / 'app_storage.json')
+    identity = account_identity(profile.get('agy.onboarding.lastLoginUsername'))
+    return dict(antigravity_reading(number, cwd), identity=identity)
+
+def antigravity_reading(number, cwd):
     if not AGY.is_file():
         return dict(status='agy_install')
     env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='1', BROWSER='/usr/bin/false')
@@ -288,8 +324,8 @@ def main():
         jobs = {
             'codex1': pool.submit(codex, 1, cwd),
             'codex2': pool.submit(codex, 2, cwd),
-            'claude1': pool.submit(claude, SUPPORT_DIR / 'Claude'),
-            'claude2': pool.submit(claude, SUPPORT_DIR / 'Claude 2/Desktop'),
+            'claude1': pool.submit(claude, SUPPORT_DIR / 'Claude', HOME_DIR / '.claude.json'),
+            'claude2': pool.submit(claude, SUPPORT_DIR / 'Claude 2/Desktop', SUPPORT_DIR / 'Claude 2/Code/.claude.json'),
             **{f'agy{n}': pool.submit(antigravity, n, cwd) for n in range(1, 5)},
         }
         results = {}

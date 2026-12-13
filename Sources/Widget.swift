@@ -10,6 +10,9 @@ struct Quota: Decodable {
 
     var resetDate: Date? { reset.map(Date.init(timeIntervalSince1970:)) }
     var isExpired: Bool { resetDate.map { $0 <= .now } ?? false }
+    var isWeeklyDepleted: Bool {
+        (title == "주간" || title.hasSuffix(" · 주간")) && percent == 0 && !isExpired
+    }
 
     var value: String {
         if isExpired { return "갱신 대기" }
@@ -33,6 +36,7 @@ struct Reading: Decodable {
     let windows: [Quota]?
     let observed: Double?
     let source: String?
+    let identity: AccountIdentity?
 
     var observedDate: Date? { observed.map(Date.init(timeIntervalSince1970:)) }
     var isStale: Bool { observedDate.map { Date.now.timeIntervalSince($0) > 1800 } ?? false }
@@ -208,12 +212,10 @@ struct DesktopWidget: View {
         let reading = model.data[key]
         let reportedWindows = reading?.windows ?? []
         let windows = provider.id == "agy" ? antigravityWindows(reportedWindows) : reportedWindows
-        let weeklyDepleted = provider.id == "agy" && windows.contains {
-            $0.title == "주간" && $0.percent == 0 && !$0.isExpired
-        }
+        let weeklyDepleted = windows.contains(where: \.isWeeklyDepleted)
         let isOpen = selected == key
-        let identity = identities[key]
-        let displayName = identity.flatMap { $0.name.isEmpty ? nil : $0.name } ?? name
+        let identity = accountIdentity(key)
+        let displayName = identity.name.isEmpty ? name : identity.name
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
@@ -260,9 +262,9 @@ struct DesktopWidget: View {
                     .accessibilityLabel("\(name) 열기")
             }
             HStack(spacing: 6) {
-                if let email = identity?.email, !email.isEmpty {
-                    Text(email).foregroundStyle(dim)
-                        .lineLimit(1).help(email)
+                if !identity.email.isEmpty {
+                    Text(identity.email).foregroundStyle(dim)
+                        .lineLimit(1).help(identity.email)
                 } else {
                     Button("이메일 입력") { editIdentity(key, account: name) }
                         .buttonStyle(.link)
@@ -303,18 +305,27 @@ struct DesktopWidget: View {
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private func accountIdentity(_ key: String) -> AccountIdentity {
+        let automatic = model.data[key]?.identity
+        let edited = identities[key]
+        return AccountIdentity(
+            name: edited.flatMap { $0.name.isEmpty ? nil : $0.name } ?? automatic?.name ?? "",
+            email: edited.flatMap { $0.email.isEmpty ? nil : $0.email } ?? automatic?.email ?? ""
+        )
+    }
+
     private func editIdentity(_ key: String, account: String) {
-        let current = identities[key]
+        let current = accountIdentity(key)
         let alert = NSAlert()
         alert.messageText = "\(account) 계정 정보"
         alert.addButton(withTitle: "저장")
         alert.addButton(withTitle: "취소")
 
-        let nameField = NSTextField(string: current?.name ?? "")
+        let nameField = NSTextField(string: current.name)
         nameField.placeholderString = "표시 이름"
         nameField.toolTip = "표시 이름"
         nameField.setAccessibilityLabel("표시 이름")
-        let emailField = NSTextField(string: current?.email ?? "")
+        let emailField = NSTextField(string: current.email)
         emailField.placeholderString = "이메일"
         emailField.toolTip = "이메일"
         emailField.setAccessibilityLabel("이메일")
