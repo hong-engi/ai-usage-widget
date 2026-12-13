@@ -11,9 +11,10 @@ struct Quota: Decodable {
     var resetDate: Date? { reset.map(Date.init(timeIntervalSince1970:)) }
     var isExpired: Bool { isExpired(at: .now) }
     var isLow: Bool { percent.map { $0 < 15 } ?? false }
+    var isFiveHour: Bool { title == "5시간" || title.hasSuffix(" · 5시간") }
     var displayOrder: Int {
         if title == "주간" || title.hasSuffix(" · 주간") { return 0 }
-        if title == "5시간" || title.hasSuffix(" · 5시간") { return 1 }
+        if isFiveHour { return 1 }
         return 2
     }
     var isWeeklyDepleted: Bool { displayOrder == 0 && percent == 0 && !isExpired }
@@ -40,13 +41,22 @@ struct Quota: Decodable {
 }
 
 private struct ResetCountdown: TimelineSchedule {
-    private static let finalDay: TimeInterval = 86_400
     let resetDate: Date
-    let showsEarly: Bool
+    private let visibilityInterval: TimeInterval
+
+    init(resetDate: Date, window: Quota) {
+        self.resetDate = resetDate
+        if window.isFiveHour {
+            visibilityInterval = 3_600
+        } else {
+            visibilityInterval = window.isLow ? .infinity : 86_400
+        }
+    }
 
     func text(at date: Date) -> String? {
-        let seconds = Int(ceil(resetDate.timeIntervalSince(date)))
-        guard seconds > 0, showsEarly || seconds <= Int(Self.finalDay) else { return nil }
+        let remaining = resetDate.timeIntervalSince(date)
+        guard remaining > 0, remaining <= visibilityInterval else { return nil }
+        let seconds = Int(ceil(remaining))
 
         switch precision(for: seconds) {
         case 3_600: return "\(seconds / 86_400)일 \((seconds % 86_400) / 3_600)시간"
@@ -60,8 +70,8 @@ private struct ResetCountdown: TimelineSchedule {
     func entries(from startDate: Date, mode: Mode) -> some Sequence<Date> {
         sequence(first: startDate) { date in
             let remaining = resetDate.timeIntervalSince(date)
-            if !showsEarly && remaining > Self.finalDay {
-                return resetDate.addingTimeInterval(-Self.finalDay)
+            if remaining > visibilityInterval {
+                return resetDate.addingTimeInterval(-visibilityInterval)
             }
             let seconds = Int(ceil(remaining))
             guard seconds > 0 else { return nil }
@@ -655,7 +665,7 @@ struct DesktopWidget: View {
     ) -> some View {
         let now = Date.now
         if let resetDate = window.resetDate, resetDate > now {
-            let countdown = ResetCountdown(resetDate: resetDate, showsEarly: window.isLow)
+            let countdown = ResetCountdown(resetDate: resetDate, window: window)
             TimelineView(countdown) { context in
                 content(context.date, countdown.text(at: context.date))
             }
