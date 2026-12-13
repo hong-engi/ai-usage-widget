@@ -66,15 +66,12 @@ struct Provider: Identifiable {
     let id: String
     let title: String
     let accounts: [String]
-    let color: Color
+    var applicationURL: URL { URL(fileURLWithPath: "/Applications/\(title).app") }
 
     static let all: [Provider] = [
-        Provider(id: "codex", title: "ChatGPT", accounts: ["ChatGPT", "ChatGPT 2"],
-                 color: Color(red: 0.47, green: 0.87, blue: 0.76)),
-        Provider(id: "agy", title: "Antigravity", accounts: (1...4).map { "Antigravity \($0)" },
-                 color: Color(red: 0.65, green: 0.71, blue: 0.99)),
-        Provider(id: "claude", title: "Claude", accounts: ["Claude", "Claude 2"],
-                 color: Color(red: 0.99, green: 0.71, blue: 0.49)),
+        Provider(id: "codex", title: "ChatGPT", accounts: ["ChatGPT", "ChatGPT 2"]),
+        Provider(id: "agy", title: "Antigravity", accounts: (1...4).map { "Antigravity \($0)" }),
+        Provider(id: "claude", title: "Claude", accounts: ["Claude", "Claude 2"]),
     ]
 }
 
@@ -85,6 +82,32 @@ final class UsageModel: ObservableObject {
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var error: String?
     private var accountEditor: NSWindow?
+    @Published private(set) var runningAccounts: Set<String> = []
+
+    func refreshRunningAccounts() {
+        runningAccounts = Set(AccountProcesses.runningAccounts().keys)
+    }
+
+    func terminateAccount(_ key: String, name: String) {
+        guard let original = AccountProcesses.runningAccounts()[key],
+              let launchDate = original.launchDate else {
+            refreshRunningAccounts()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "\(name) 종료"
+        alert.informativeText = "진행 중인 작업이 있다면 앱에서 저장한 뒤 종료하세요."
+        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: "종료")
+        NSApp.activate()
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        if let current = AccountProcesses.runningAccounts()[key],
+           current.processIdentifier == original.processIdentifier,
+           current.launchDate == launchDate {
+            _ = current.terminate()
+        }
+        refreshRunningAccounts()
+    }
 
     func showAccountEditor(account: String, identity: AccountIdentity, save: @escaping (AccountIdentity) -> Void) {
         if let accountEditor, accountEditor.isVisible {
@@ -222,6 +245,7 @@ struct DesktopWidget: View {
                     ForEach(Provider.all) { provider in
                         section(for: provider)
                     }
+                    depletedSection
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 14)
@@ -239,6 +263,13 @@ struct DesktopWidget: View {
         }
         .padding(7)
         .preferredColorScheme(.dark)
+        .onAppear(perform: model.refreshRunningAccounts)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            model.refreshRunningAccounts()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            model.refreshRunningAccounts()
+        }
     }
 
     private var header: some View {
@@ -265,23 +296,56 @@ struct DesktopWidget: View {
     }
 
     private func section(for provider: Provider) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(provider.title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(provider.color)
-                .padding(.horizontal, 3)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(Array(provider.accounts.enumerated()), id: \.offset) { index, name in
-                account(name, provider: provider, number: index + 1)
+        let rows = provider.accounts.enumerated().filter { !isDepleted(provider, number: $0.offset + 1) }
+        return VStack(alignment: .leading, spacing: 5) {
+            if !rows.isEmpty {
+                sectionTitle(provider.title)
+                ForEach(rows, id: \.offset) { index, name in
+                    account(name, provider: provider, number: index + 1)
+                }
             }
         }
+    }
+
+    private var depletedSection: some View {
+        let hasDepleted = Provider.all.contains { provider in
+            provider.accounts.indices.contains { isDepleted(provider, number: $0 + 1) }
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            if hasDepleted {
+                sectionTitle("주간 소진")
+                ForEach(Provider.all) { provider in
+                    let rows = provider.accounts.enumerated().filter { isDepleted(provider, number: $0.offset + 1) }
+                    ForEach(rows, id: \.offset) { index, name in
+                        account(name, provider: provider, number: index + 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(dim)
+            .padding(.horizontal, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func displayWindows(_ reading: Reading?, provider: Provider) -> [Quota] {
+        let windows = reading?.windows ?? []
+        return provider.id == "agy" ? antigravityWindows(windows) : windows
+    }
+
+    private func isDepleted(_ provider: Provider, number: Int) -> Bool {
+        displayWindows(model.data["\(provider.id)\(number)"], provider: provider)
+            .contains(where: \.isWeeklyDepleted)
     }
 
     private func account(_ name: String, provider: Provider, number: Int) -> some View {
         let key = "\(provider.id)\(number)"
         let reading = model.data[key]
-        let reportedWindows = reading?.windows ?? []
-        let windows = provider.id == "agy" ? antigravityWindows(reportedWindows) : reportedWindows
+        let windows = displayWindows(reading, provider: provider)
         let weeklyDepleted = windows.contains(where: \.isWeeklyDepleted)
         let isOpen = selected == key
         let identity = accountIdentity(key)
@@ -289,6 +353,7 @@ struct DesktopWidget: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
+                    if !isOpen { model.refreshRunningAccounts() }
                     withAnimation(.easeInOut(duration: 0.15)) {
                         selected = isOpen ? nil : key
                     }
@@ -305,7 +370,7 @@ struct DesktopWidget: View {
                         Spacer(minLength: 0)
                         if !isOpen {
                             ForEach(Array(windows.prefix(2).enumerated()), id: \.offset) { _, window in
-                                summary(window, tint: weeklyDepleted ? dim : provider.color)
+                                summary(window)
                             }
                         }
                     }
@@ -327,8 +392,7 @@ struct DesktopWidget: View {
                 Button("열기") { openAccount(name, provider: provider, number: number) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(weeklyDepleted)
-                    .help(weeklyDepleted ? "주간 한도 소진" : "\(name) 열기")
+                    .help("\(name) 열기")
                     .accessibilityLabel("\(name) 열기")
             }
             HStack(spacing: 6) {
@@ -354,7 +418,7 @@ struct DesktopWidget: View {
                 if !windows.isEmpty {
                     Divider().overlay(.white.opacity(0.1))
                     ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
-                        detail(window, tint: provider.color, source: reading?.source)
+                        detail(window, source: reading?.source)
                     }
                     if let date = reading?.observedDate {
                         Text("기록 \(date.formatted(.dateTime.month().day().hour().minute()))")
@@ -368,8 +432,17 @@ struct DesktopWidget: View {
                     .buttonStyle(.link)
                     .font(.system(size: 11))
                 }
+                if model.runningAccounts.contains(key) {
+                    HStack {
+                        Spacer()
+                        Button("프로세스 종료") { model.terminateAccount(key, name: name) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
             }
         }
+        .opacity(weeklyDepleted ? 0.75 : 1)
         .padding(.horizontal, 10)
         .padding(.bottom, 7)
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
@@ -430,33 +503,33 @@ struct DesktopWidget: View {
         }
     }
 
-    private func summary(_ window: Quota, tint: Color) -> some View {
+    private func summary(_ window: Quota) -> some View {
         VStack(alignment: .trailing, spacing: 2) {
             Text(window.value)
                 .font(.system(size: window.isExpired ? 10 : 15, weight: .semibold, design: .monospaced))
-                .foregroundStyle(window.percent.map { $0 <= 15 && !window.isExpired } == true ? .orange : tint)
+                .foregroundStyle(remainingColor(window))
                 .lineLimit(1)
             Text(window.title.replacingOccurrences(of: " Models", with: "", options: .caseInsensitive))
                 .font(.system(size: 9)).foregroundStyle(dim)
                 .lineLimit(1)
+            if let value = window.percent, !window.isExpired {
+                quotaBar(value, window: window, height: 3)
+            }
         }
         .frame(width: 76, alignment: .trailing)
         .accessibilityElement(children: .combine)
     }
 
-    private func detail(_ window: Quota, tint: Color, source: String?) -> some View {
+    private func detail(_ window: Quota, source: String?) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(window.title).font(.system(size: 11)).lineLimit(2)
                 Spacer()
                 Text(window.value).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(remainingColor(window))
             }
             if let value = window.percent, !window.isExpired {
-                ProgressView(value: value / 100)
-                    .progressViewStyle(.linear)
-                    .tint(value <= 15 ? .orange : tint)
-                    .accessibilityLabel("남은 한도")
+                quotaBar(value, window: window, height: 5)
             }
             if let date = window.resetDate {
                 Text("초기화 \(date.formatted(.dateTime.month().day().weekday(.abbreviated).hour().minute()))")
@@ -465,6 +538,25 @@ struct DesktopWidget: View {
                 Text("초기화 시각 기록 없음").font(.system(size: 10)).foregroundStyle(dim)
             }
         }
+    }
+
+    private func remainingColor(_ window: Quota) -> Color {
+        guard let remaining = window.percent, !window.isExpired else { return dim }
+        if remaining <= 20 { return Color(red: 1, green: 0.48, blue: 0.48) }
+        if remaining <= 50 { return Color(red: 1, green: 0.76, blue: 0.38) }
+        return Color(red: 0.49, green: 0.86, blue: 0.65)
+    }
+
+    private func quotaBar(_ value: Double, window: Quota, height: CGFloat) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.11))
+                Capsule().fill(remainingColor(window))
+                    .frame(width: geometry.size.width * value / 100)
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
     }
 
     private var footer: some View {

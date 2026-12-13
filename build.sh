@@ -12,7 +12,7 @@ cp "$source_dir/usage.py" "$app_dir/Contents/Resources/usage.py"
 xcrun --sdk macosx swiftc -parse-as-library \
     -target "$(uname -m)-apple-macos14.0" \
     -module-cache-path "$output_dir/module-cache" -O \
-    "$source_dir/Widget.swift" -o "$app_dir/Contents/MacOS/DesktopQuota"
+    "$source_dir/Widget.swift" "$source_dir/AccountProcesses.swift" -o "$app_dir/Contents/MacOS/DesktopQuota"
 
 plutil -lint "$app_dir/Contents/Info.plist"
 codesign --force --sign - "$app_dir"
