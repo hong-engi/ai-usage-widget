@@ -206,7 +206,11 @@ struct DesktopWidget: View {
     private func account(_ name: String, provider: Provider, number: Int) -> some View {
         let key = "\(provider.id)\(number)"
         let reading = model.data[key]
-        let windows = reading?.windows ?? []
+        let reportedWindows = reading?.windows ?? []
+        let windows = provider.id == "agy" ? antigravityWindows(reportedWindows) : reportedWindows
+        let weeklyDepleted = provider.id == "agy" && windows.contains {
+            $0.title == "주간" && $0.percent == 0 && !$0.isExpired
+        }
         let isOpen = selected == key
         let identity = identities[key]
         let displayName = identity.flatMap { $0.name.isEmpty ? nil : $0.name } ?? name
@@ -228,8 +232,8 @@ struct DesktopWidget: View {
                         }
                         Spacer(minLength: 0)
                         if !isOpen {
-                            ForEach(Array(compact(windows, provider: provider).enumerated()), id: \.offset) { _, window in
-                                summary(window, tint: provider.color)
+                            ForEach(Array(windows.prefix(2).enumerated()), id: \.offset) { _, window in
+                                summary(window, tint: weeklyDepleted ? dim : provider.color)
                             }
                         }
                     }
@@ -251,6 +255,8 @@ struct DesktopWidget: View {
                 Button("열기") { openAccount(name, provider: provider, number: number) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(weeklyDepleted)
+                    .help(weeklyDepleted ? "주간 한도 소진" : "\(name) 열기")
                     .accessibilityLabel("\(name) 열기")
             }
             HStack(spacing: 6) {
@@ -262,7 +268,9 @@ struct DesktopWidget: View {
                         .buttonStyle(.link)
                 }
                 Spacer(minLength: 0)
-                if windows.isEmpty {
+                if weeklyDepleted {
+                    Text("주간 소진").foregroundStyle(.orange)
+                } else if windows.isEmpty {
                     Text(reading?.statusText ?? (model.refreshing ? "조회 중" : "조회 대기"))
                         .foregroundStyle(dim).lineLimit(1)
                 } else if reading?.isStale == true {
@@ -355,13 +363,17 @@ struct DesktopWidget: View {
         alert.runModal()
     }
 
-    private func compact(_ windows: [Quota], provider: Provider) -> [Quota] {
-        guard provider.id == "agy" else { return Array(windows.prefix(2)) }
-        let tightest = ["5시간", "주간"].compactMap { suffix in
-            windows.filter { $0.title.hasSuffix(" · \(suffix)") }
-                .min { ($0.percent ?? 101) < ($1.percent ?? 101) }
+    private func antigravityWindows(_ windows: [Quota]) -> [Quota] {
+        ["5시간", "주간"].compactMap { period in
+            let matches = windows.filter { $0.title.hasSuffix(" · \(period)") }
+            let current = matches.filter { !$0.isExpired }
+            let candidates = current.isEmpty ? matches : current
+            guard let tightest = candidates.min(by: { ($0.percent ?? 101) < ($1.percent ?? 101) }) else {
+                return nil
+            }
+            return Quota(title: period, percent: tightest.percent, reset: tightest.reset,
+                         amount: tightest.amount, limit: tightest.limit)
         }
-        return tightest.isEmpty ? Array(windows.prefix(2)) : tightest
     }
 
     private func summary(_ window: Quota, tint: Color) -> some View {
