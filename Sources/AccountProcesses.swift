@@ -3,33 +3,31 @@ import Darwin
 
 @MainActor
 enum AccountProcesses {
-    static func runningAccounts() -> [String: NSRunningApplication] {
+    static func runningAccounts(for providers: [Provider] = Provider.all) -> [String: NSRunningApplication] {
         var result: [String: NSRunningApplication] = [:]
 
-        for provider in Provider.all {
+        for provider in providers {
             guard let bundle = Bundle(url: provider.applicationURL),
                   let identifier = bundle.bundleIdentifier else { continue }
+            let bundlePath = canonical(provider.applicationURL.path)
             let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-                .filter { !$0.isTerminated && $0.bundleURL.map { canonical($0.path) } == canonical(provider.applicationURL.path) }
-            var matches: [String: [NSRunningApplication]] = [:]
-            var unreadable = false
+                .filter { !$0.isTerminated && $0.bundleURL.map { canonical($0.path) } == bundlePath }
+            let secondChatGPTPath = provider.id == "codex" ? chatGPTSecondDataPath().map(canonical) : nil
             for app in candidates {
-                guard let arguments = arguments(for: app.processIdentifier) else {
-                    unreadable = true
-                    break
-                }
-                guard let number = profileNumber(arguments, provider: provider) else { continue }
-                matches["\(provider.id)\(number)", default: []].append(app)
-            }
-            if unreadable { continue }
-            for (key, applications) in matches where applications.count == 1 {
-                result[key] = applications[0]
+                guard let arguments = arguments(for: app.processIdentifier),
+                      let number = profileNumber(arguments, provider: provider, secondChatGPTPath: secondChatGPTPath)
+                else { continue }
+                let key = "\(provider.id)\(number)"
+                if let existing = result[key],
+                   (existing.launchDate ?? .distantPast, existing.processIdentifier)
+                    >= (app.launchDate ?? .distantPast, app.processIdentifier) { continue }
+                result[key] = app
             }
         }
         return result
     }
 
-    private static func profileNumber(_ arguments: [String], provider: Provider) -> Int? {
+    private static func profileNumber(_ arguments: [String], provider: Provider, secondChatGPTPath: String?) -> Int? {
         let option = "--user-data-dir"
         let selectors = arguments.indices.dropFirst().filter {
             arguments[$0] == option || arguments[$0].hasPrefix(option + "=")
@@ -57,8 +55,7 @@ enum AccountProcesses {
             return path == canonical(home.appendingPathComponent("Library/Application Support/Claude 2/Desktop").path)
                 ? 2 : nil
         case "codex":
-            guard let second = chatGPTSecondDataPath() else { return nil }
-            return path == canonical(second) ? 2 : nil
+            return path == secondChatGPTPath ? 2 : nil
         default:
             return nil
         }

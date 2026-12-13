@@ -9,7 +9,8 @@ struct Quota: Decodable {
     let limit: Double?
 
     var resetDate: Date? { reset.map(Date.init(timeIntervalSince1970:)) }
-    var isExpired: Bool { resetDate.map { $0 <= .now } ?? false }
+    var isExpired: Bool { isExpired(at: .now) }
+    var isLow: Bool { percent.map { $0 < 15 } ?? false }
     var displayOrder: Int {
         if title == "주간" || title.hasSuffix(" · 주간") { return 0 }
         if title == "5시간" || title.hasSuffix(" · 5시간") { return 1 }
@@ -17,8 +18,12 @@ struct Quota: Decodable {
     }
     var isWeeklyDepleted: Bool { displayOrder == 0 && percent == 0 && !isExpired }
 
-    var value: String {
-        if isExpired { return "갱신 대기" }
+    func isExpired(at date: Date) -> Bool {
+        resetDate.map { $0 <= date } ?? false
+    }
+
+    func value(at date: Date) -> String {
+        if isExpired(at: date) { return "갱신 대기" }
         if let percent {
             if percent > 0 && percent < 1 { return "<1%" }
             return "\(Int(percent.rounded(.down)))%"
@@ -31,6 +36,46 @@ struct Quota: Decodable {
             return "\(remaining) 남음"
         }
         return "—"
+    }
+}
+
+private struct ResetCountdown: TimelineSchedule {
+    private static let finalDay: TimeInterval = 86_400
+    let resetDate: Date
+    let showsEarly: Bool
+
+    func text(at date: Date) -> String? {
+        let seconds = Int(ceil(resetDate.timeIntervalSince(date)))
+        guard seconds > 0, showsEarly || seconds <= Int(Self.finalDay) else { return nil }
+
+        switch precision(for: seconds) {
+        case 3_600: return "\(seconds / 86_400)일 \((seconds % 86_400) / 3_600)시간"
+        case 60: return "\(seconds / 3_600)시간 \((seconds % 3_600) / 60)분"
+        default:
+            if seconds < 60 { return "\(seconds)초" }
+            return "\(seconds / 60)분 \(seconds % 60)초"
+        }
+    }
+
+    func entries(from startDate: Date, mode: Mode) -> some Sequence<Date> {
+        sequence(first: startDate) { date in
+            let remaining = resetDate.timeIntervalSince(date)
+            if !showsEarly && remaining > Self.finalDay {
+                return resetDate.addingTimeInterval(-Self.finalDay)
+            }
+            let seconds = Int(ceil(remaining))
+            guard seconds > 0 else { return nil }
+
+            let step = precision(for: seconds)
+            let next = max(0, (seconds / step) * step - 1)
+            return resetDate.addingTimeInterval(-Double(next))
+        }
+    }
+
+    private func precision(for seconds: Int) -> Int {
+        if seconds >= 86_400 { return 3_600 }
+        if seconds >= 3_600 { return 60 }
+        return 1
     }
 }
 
@@ -76,6 +121,11 @@ struct Provider: Identifiable {
         Provider(id: "agy", title: "Antigravity", accounts: (1...4).map { "Antigravity \($0)" }),
         Provider(id: "claude", title: "Claude", accounts: ["Claude", "Claude 2"]),
     ]
+
+    func launcherURL(for number: Int) -> URL {
+        let name = id == "agy" ? "anti\(number)" : accounts[number - 1]
+        return URL(fileURLWithPath: "/Applications/\(name).app")
+    }
 }
 
 @MainActor
@@ -86,13 +136,61 @@ final class UsageModel: ObservableObject {
     @Published private(set) var error: String?
     private var accountEditor: NSWindow?
     @Published private(set) var runningAccounts: Set<String> = []
+    @Published private(set) var openingAccounts: Set<String> = []
 
     func refreshRunningAccounts() {
         runningAccounts = Set(AccountProcesses.runningAccounts().keys)
     }
 
-    func terminateAccount(_ key: String, name: String) {
-        guard let original = AccountProcesses.runningAccounts()[key],
+    func openAccount(_ key: String, provider: Provider, number: Int) {
+        guard !openingAccounts.contains(key) else { return }
+        if let running = AccountProcesses.runningAccounts(for: [provider])[key] {
+            if running.isHidden { _ = running.unhide() }
+            NSApp.yieldActivation(to: running)
+            if running.activate(options: [.activateAllWindows]) {
+                refreshRunningAccounts()
+                return
+            }
+            guard running.isTerminated else {
+                showAccountError("\(provider.accounts[number - 1]) 창을 열 수 없습니다.")
+                return
+            }
+        }
+
+        let url = provider.launcherURL(for: number)
+        let errorTitle = "\(url.lastPathComponent)을 열 수 없습니다."
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            showAccountError(errorTitle, detail: "응용 프로그램 폴더의 런처를 확인해 주세요.")
+            return
+        }
+
+        openingAccounts.insert(key)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+            Task { @MainActor in
+                defer {
+                    self.openingAccounts.remove(key)
+                    self.refreshRunningAccounts()
+                }
+                if let error {
+                    self.showAccountError(errorTitle, detail: error.localizedDescription)
+                    return
+                }
+                // A launcher can exit before its profile appears in NSWorkspace.
+                for _ in 0..<30 {
+                    if AccountProcesses.runningAccounts(for: [provider])[key] != nil { return }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                if AccountProcesses.runningAccounts(for: [provider])[key] == nil {
+                    self.showAccountError("실행 중인 \(provider.accounts[number - 1]) 프로필을 확인할 수 없습니다.")
+                }
+            }
+        }
+    }
+
+    func terminateAccount(_ key: String, name: String, provider: Provider) {
+        guard let original = AccountProcesses.runningAccounts(for: [provider])[key],
               let launchDate = original.launchDate else {
             refreshRunningAccounts()
             return
@@ -104,12 +202,21 @@ final class UsageModel: ObservableObject {
         alert.addButton(withTitle: "종료")
         NSApp.activate()
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        if let current = AccountProcesses.runningAccounts()[key],
+        if let current = AccountProcesses.runningAccounts(for: [provider])[key],
            current.processIdentifier == original.processIdentifier,
-           current.launchDate == launchDate {
-            _ = current.terminate()
+           current.launchDate == launchDate,
+           !current.terminate(), !current.isTerminated {
+            showAccountError("\(name)을 종료할 수 없습니다.")
         }
         refreshRunningAccounts()
+    }
+
+    private func showAccountError(_ title: String, detail: String? = nil) {
+        let alert = NSAlert()
+        alert.messageText = title
+        if let detail { alert.informativeText = detail }
+        NSApp.activate()
+        alert.runModal()
     }
 
     func showAccountEditor(account: String, identity: AccountIdentity, save: @escaping (AccountIdentity) -> Void) {
@@ -357,7 +464,6 @@ struct DesktopWidget: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    if !isOpen { model.refreshRunningAccounts() }
                     withAnimation(.easeInOut(duration: 0.15)) {
                         selected = isOpen ? nil : key
                     }
@@ -393,11 +499,18 @@ struct DesktopWidget: View {
                 .help("이름과 이메일 수정")
                 .accessibilityLabel("\(name) 이름과 이메일 수정")
 
-                Button("열기") { openAccount(name, provider: provider, number: number) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("\(name) 열기")
-                    .accessibilityLabel("\(name) 열기")
+                VStack(spacing: 2) {
+                    Button("열기") { model.openAccount(key, provider: provider, number: number) }
+                        .disabled(model.openingAccounts.contains(key))
+                        .help("\(name) 열기")
+                        .accessibilityLabel("\(name) 열기")
+                    Button("종료") { model.terminateAccount(key, name: name, provider: provider) }
+                        .disabled(!model.runningAccounts.contains(key) || model.openingAccounts.contains(key))
+                        .help("\(name) 종료")
+                        .accessibilityLabel("\(name) 종료")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             HStack(spacing: 6) {
                 if !identity.email.isEmpty {
@@ -436,14 +549,6 @@ struct DesktopWidget: View {
                     .buttonStyle(.link)
                     .font(.system(size: 11))
                 }
-                if model.runningAccounts.contains(key) {
-                    HStack {
-                        Spacer()
-                        Button("프로세스 종료") { model.terminateAccount(key, name: name) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-                }
             }
         }
         .opacity(weeklyDepleted ? 0.75 : 1)
@@ -472,28 +577,6 @@ struct DesktopWidget: View {
         }
     }
 
-    private func openAccount(_ account: String, provider: Provider, number: Int) {
-        let launcher = provider.id == "agy" ? "anti\(number)" : account
-        let url = URL(fileURLWithPath: "/Applications/\(launcher).app")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            showLaunchError(launcher)
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
-            guard error != nil else { return }
-            Task { @MainActor in showLaunchError(launcher) }
-        }
-    }
-
-    private func showLaunchError(_ launcher: String) {
-        let alert = NSAlert()
-        alert.messageText = "\(launcher).app을 열 수 없습니다"
-        alert.informativeText = "응용 프로그램 폴더의 런처를 확인해 주세요."
-        NSApp.activate()
-        alert.runModal()
-    }
-
     private func antigravityWindows(_ windows: [Quota]) -> [Quota] {
         ["5시간", "주간"].compactMap { period in
             let matches = windows.filter { $0.title.hasSuffix(" · \(period)") }
@@ -508,54 +591,100 @@ struct DesktopWidget: View {
     }
 
     private func summary(_ window: Quota) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(window.value)
-                .font(.system(size: window.isExpired ? 10 : 15, weight: .semibold, design: .monospaced))
-                .foregroundStyle(remainingColor(window))
-                .lineLimit(1)
-            Text(window.title.replacingOccurrences(of: " Models", with: "", options: .caseInsensitive))
-                .font(.system(size: 9)).foregroundStyle(dim)
-                .lineLimit(1)
-            if let value = window.percent, !window.isExpired {
-                quotaBar(value, window: window, height: 3)
+        quotaTimeline(window) { now, countdown in
+            let expired = window.isExpired(at: now)
+            let color = remainingColor(window.percent, expired: expired)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(window.value(at: now))
+                    .font(.system(size: expired ? 10 : 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                Text(window.title.replacingOccurrences(of: " Models", with: "", options: .caseInsensitive))
+                    .font(.system(size: 9)).foregroundStyle(dim)
+                    .lineLimit(1)
+                if let value = window.percent, !expired {
+                    quotaBar(value, color: color, height: 3)
+                }
+                if let countdown {
+                    countdownLabel(countdown)
+                } else if window.isLow && window.resetDate == nil {
+                    Text("초기화 시각 없음").font(.system(size: 9)).foregroundStyle(dim)
+                        .lineLimit(1)
+                }
             }
+            .frame(width: 76, alignment: .trailing)
+            .accessibilityElement(children: .combine)
         }
-        .frame(width: 76, alignment: .trailing)
-        .accessibilityElement(children: .combine)
     }
 
     private func detail(_ window: Quota, source: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(window.title).font(.system(size: 11)).lineLimit(2)
-                Spacer()
-                Text(window.value).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(remainingColor(window))
-            }
-            if let value = window.percent, !window.isExpired {
-                quotaBar(value, window: window, height: 5)
-            }
-            if let date = window.resetDate {
-                Text("초기화 \(date.formatted(.dateTime.month().day().weekday(.abbreviated).hour().minute()))")
-                    .font(.system(size: 10)).foregroundStyle(dim)
-            } else if source == "Claude Desktop" {
-                Text("초기화 시각 기록 없음").font(.system(size: 10)).foregroundStyle(dim)
+        quotaTimeline(window) { now, countdown in
+            let expired = window.isExpired(at: now)
+            let color = remainingColor(window.percent, expired: expired)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(window.title).font(.system(size: 11)).lineLimit(2)
+                    Spacer()
+                    Text(window.value(at: now))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(color)
+                }
+                if let value = window.percent, !expired {
+                    quotaBar(value, color: color, height: 5)
+                }
+                if let date = window.resetDate {
+                    HStack {
+                        Text("초기화 \(date.formatted(.dateTime.month().day().weekday(.abbreviated).hour().minute()))")
+                            .font(.system(size: 10)).foregroundStyle(dim)
+                        if let countdown {
+                            Spacer()
+                            countdownLabel(countdown)
+                        }
+                    }
+                } else if source == "Claude Desktop" {
+                    Text("초기화 시각 기록 없음").font(.system(size: 10)).foregroundStyle(dim)
+                }
             }
         }
     }
 
-    private func remainingColor(_ window: Quota) -> Color {
-        guard let remaining = window.percent, !window.isExpired else { return dim }
+    @ViewBuilder
+    private func quotaTimeline<Content: View>(
+        _ window: Quota,
+        @ViewBuilder content: @escaping (Date, String?) -> Content
+    ) -> some View {
+        let now = Date.now
+        if let resetDate = window.resetDate, resetDate > now {
+            let countdown = ResetCountdown(resetDate: resetDate, showsEarly: window.isLow)
+            TimelineView(countdown) { context in
+                content(context.date, countdown.text(at: context.date))
+            }
+        } else {
+            content(now, nil)
+        }
+    }
+
+    private func countdownLabel(_ countdown: String) -> some View {
+        Text("\(countdown) 후")
+            .font(.system(size: 9, weight: .medium, design: .monospaced))
+            .foregroundStyle(.orange)
+            .lineLimit(1)
+            .help("초기화까지 \(countdown)")
+            .accessibilityLabel("초기화까지 \(countdown)")
+    }
+
+    private func remainingColor(_ percent: Double?, expired: Bool) -> Color {
+        guard let remaining = percent, !expired else { return dim }
         if remaining <= 20 { return Color(red: 1, green: 0.48, blue: 0.48) }
         if remaining <= 50 { return Color(red: 1, green: 0.76, blue: 0.38) }
         return Color(red: 0.49, green: 0.86, blue: 0.65)
     }
 
-    private func quotaBar(_ value: Double, window: Quota, height: CGFloat) -> some View {
+    private func quotaBar(_ value: Double, color: Color, height: CGFloat) -> some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.11))
-                Capsule().fill(remainingColor(window))
+                Capsule().fill(color)
                     .frame(width: geometry.size.width * value / 100)
             }
         }
