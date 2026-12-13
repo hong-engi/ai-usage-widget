@@ -470,7 +470,7 @@ struct DesktopWidget: View {
         let weeklyDepleted = windows.contains(where: \.isWeeklyDepleted)
         let isOpen = selected == key
         let identity = accountIdentity(key)
-        let displayName = identity.name.isEmpty ? name : identity.name
+        let displayName = identity.name.isEmpty ? "계정 \(number)" : identity.name
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
@@ -483,10 +483,6 @@ struct DesktopWidget: View {
                             .font(.system(size: 8, weight: .semibold)).foregroundStyle(dim)
                         Text(displayName).font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
-                        if displayName != name {
-                            Text(name).font(.system(size: 10)).foregroundStyle(dim)
-                                .lineLimit(1)
-                        }
                         Spacer(minLength: 0)
                         if !isOpen {
                             ForEach(Array(windows.prefix(2).enumerated()), id: \.offset) { _, window in
@@ -498,6 +494,7 @@ struct DesktopWidget: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(isOpen ? "접기" : "자세히 보기")
 
                 Button {
                     editIdentity(key, account: name)
@@ -507,18 +504,28 @@ struct DesktopWidget: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(dim)
                 .help("이름과 이메일 수정")
-                .accessibilityLabel("\(name) 이름과 이메일 수정")
+                .accessibilityLabel("\(displayName) 이름과 이메일 수정")
 
                 VStack(spacing: 2) {
-                    Button("열기") { model.openAccount(key, provider: provider, number: number) }
-                        .disabled(model.openingAccounts.contains(key))
-                        .help("\(name) 열기")
-                        .accessibilityLabel("\(name) 열기")
-                    Button("종료") { model.terminateAccount(key, name: name, provider: provider) }
-                        .disabled(!model.runningAccounts.contains(key) || model.openingAccounts.contains(key))
-                        .help("\(name) 종료")
-                        .accessibilityLabel("\(name) 종료")
+                    Button {
+                        model.openAccount(key, provider: provider, number: number)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square").frame(width: 14)
+                    }
+                    .disabled(model.openingAccounts.contains(key))
+                    .help("열기")
+                    .accessibilityLabel("\(displayName) 열기")
+
+                    Button {
+                        model.terminateAccount(key, name: name, provider: provider)
+                    } label: {
+                        Image(systemName: "power").frame(width: 14)
+                    }
+                    .disabled(!model.runningAccounts.contains(key) || model.openingAccounts.contains(key))
+                    .help("종료")
+                    .accessibilityLabel("\(displayName) 종료")
                 }
+                .font(.system(size: 10, weight: .medium))
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
@@ -542,8 +549,11 @@ struct DesktopWidget: View {
             }
             .font(.system(size: 10))
             if isOpen {
+                Divider().overlay(.white.opacity(0.1))
+                Text(name)
+                    .font(.system(size: 10)).foregroundStyle(dim)
+                    .lineLimit(1)
                 if !windows.isEmpty {
-                    Divider().overlay(.white.opacity(0.1))
                     ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
                         detail(window, source: reading?.source)
                     }
