@@ -168,6 +168,12 @@ struct Provider: Identifiable {
     }
     var percentRounding: FloatingPointRoundingRule { id == "agy" ? .toNearestOrAwayFromZero : .down }
 
+    func isLabeledUltra(_ customName: String?) -> Bool {
+        guard id == "claude", let customName else { return false }
+        return customName.range(of: #"(?:^|[^\p{L}\p{N}])(?:ULTRA|울트라)(?:$|[^\p{L}\p{N}])"#,
+                                options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static let claude = Provider(id: "claude", title: "Claude", accounts: ["Claude", "Claude 2", "Claude 3"])
     static let duet = Provider(id: "duet", title: "Claude Duet", accounts: DuetProfiles.numbers.map { "Claude Duet \($0)" })
     static let all: [Provider] = [
@@ -857,6 +863,7 @@ struct DesktopWidget: View {
         let provider = account.provider
         let identity = accountIdentity(account.id, provider: provider)
         let label = identity.name.isEmpty ? account.name : "\(account.name) · \(identity.name)"
+        let ultra = provider.isLabeledUltra(identities[account.id]?.name)
         let window = account.fiveHour
         let appPath = provider.applicationURL.path
         let iconPath = FileManager.default.fileExists(atPath: appPath) ? appPath : provider.launcherURL(for: account.number).path
@@ -866,7 +873,7 @@ struct DesktopWidget: View {
                 let value = window.value(at: now, rounding: provider.percentRounding)
                 let resetRemaining = countdown?.text(at: now, onlyWhenVisible: false)
                 let reset = resetRemaining.map { " · 초기화까지 \($0)" } ?? ""
-                quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now)) {
+                quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil) {
                     Image(nsImage: icon)
                         .resizable()
                         .scaledToFit()
@@ -885,7 +892,9 @@ struct DesktopWidget: View {
     }
 
     private func compactWeeklyQuota(_ weekly: Quota, label: String) -> some View {
-        quotaTimeline(weekly) { now, countdown in
+        let barWidth: CGFloat = 38
+        let barHeight: CGFloat = 4
+        return quotaTimeline(weekly) { now, countdown in
             let expired = weekly.isExpired(at: now)
             let percent = expired ? nil : weekly.percent
             let value = percent.map { ($0 / 100).formatted(.percent.precision(.fractionLength(0...2))) }
@@ -897,14 +906,20 @@ struct DesktopWidget: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(tint.opacity(0.28))
                         if fraction > 0 {
-                            Capsule().fill(tint).frame(width: 38 * fraction)
+                            Capsule().fill(tint).frame(width: barWidth * fraction)
                         }
                     }
                 } else {
                     Capsule().strokeBorder(dim.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
                 }
             }
-            .frame(width: 38, height: 4)
+            .frame(width: barWidth, height: barHeight)
+            .overlay {
+                if percent != nil, let timeRemaining = weekly.remainingTimeFraction(at: now) {
+                    timeMarker(height: barHeight + 4)
+                        .position(x: barWidth * timeRemaining, y: barHeight / 2)
+                }
+            }
             .frame(width: 60, height: 10)
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
