@@ -3,31 +3,69 @@ import Darwin
 
 @MainActor
 enum AccountProcesses {
-    static func runningAccounts(for providers: [Provider] = Provider.all) -> [String: NSRunningApplication] {
-        var result: [String: NSRunningApplication] = [:]
-
-        for provider in providers {
-            guard let bundle = Bundle(url: provider.applicationURL),
-                  let identifier = bundle.bundleIdentifier else { continue }
-            let bundlePath = canonical(provider.applicationURL.path)
-            let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-                .filter { !$0.isTerminated && $0.bundleURL.map { canonical($0.path) } == bundlePath }
-            let secondChatGPTPath = provider.id == "codex" ? chatGPTSecondDataPath().map(canonical) : nil
-            for app in candidates {
-                guard let arguments = arguments(for: app.processIdentifier),
-                      let number = profileNumber(arguments, provider: provider, secondChatGPTPath: secondChatGPTPath)
-                else { continue }
-                let key = "\(provider.id)\(number)"
-                if let existing = result[key],
-                   (existing.launchDate ?? .distantPast, existing.processIdentifier)
-                    >= (app.launchDate ?? .distantPast, app.processIdentifier) { continue }
-                result[key] = app
-            }
+    static func runningAccounts(for providerID: String, in applicationURL: URL) -> [Int: NSRunningApplication] {
+        guard let bundle = Bundle(url: applicationURL),
+              let identifier = bundle.bundleIdentifier else { return [:] }
+        let bundlePath = canonical(applicationURL.path)
+        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            .filter { !$0.isTerminated && $0.bundleURL.map { canonical($0.path) } == bundlePath }
+        let secondChatGPTPath = providerID == "codex" ? chatGPTSecondDataPath().map(canonical) : nil
+        var result: [Int: NSRunningApplication] = [:]
+        for app in candidates {
+            guard let arguments = arguments(for: app.processIdentifier),
+                  let number = profileNumber(arguments, providerID: providerID, secondChatGPTPath: secondChatGPTPath)
+            else { continue }
+            if let existing = result[number],
+               (existing.launchDate ?? .distantPast, existing.processIdentifier)
+                >= (app.launchDate ?? .distantPast, app.processIdentifier) { continue }
+            result[number] = app
         }
         return result
     }
 
-    private static func profileNumber(_ arguments: [String], provider: Provider, secondChatGPTPath: String?) -> Int? {
+    static func openApplication(at url: URL, configuration: NSWorkspace.OpenConfiguration) async throws -> NSRunningApplication {
+        try await withCheckedThrowingContinuation { continuation in
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+                if let app {
+                    continuation.resume(returning: app)
+                } else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: url]))
+                }
+            }
+        }
+    }
+
+    static func focus(_ app: NSRunningApplication) async -> Bool {
+        if app.isHidden { _ = app.unhide() }
+        let options: NSApplication.ActivationOptions = [.activateAllWindows]
+        if app.isActive { return app.activate(options: options) }
+
+        // Clicks in the nonactivating panel can leave another app in front.
+        if !NSApp.isActive {
+            NSApp.activate()
+            for _ in 0..<10 {
+                if NSApp.isActive || app.isTerminated { break }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        guard !app.isTerminated else { return false }
+        if NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate(from: .current, options: options)
+        } else {
+            _ = app.activate(options: options)
+        }
+        for _ in 0..<10 {
+            if app.isActive { return true }
+            if app.isTerminated { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return app.isActive
+    }
+
+    private static func profileNumber(_ arguments: [String], providerID: String, secondChatGPTPath: String?) -> Int? {
+        if providerID == "duet" { return DuetProfiles.profileNumber(in: arguments) }
+
         let option = "--user-data-dir"
         let selectors = arguments.indices.dropFirst().filter {
             arguments[$0] == option || arguments[$0].hasPrefix(option + "=")
@@ -44,21 +82,25 @@ enum AccountProcesses {
         }
         guard value.hasPrefix("/") else { return nil }
 
-        let home = FileManager.default.homeDirectoryForCurrentUser
         let path = canonical(value)
-        switch provider.id {
+        if providerID == "codex" {
+            if path == canonical(AccountProfiles.defaultChatGPTData.path) { return 1 }
+            if path == secondChatGPTPath { return 2 }
+        }
+        let directory = URL(fileURLWithPath: value).deletingLastPathComponent().lastPathComponent
+        guard let number = Int(directory.split(separator: " ").last ?? ""), number > 1 else { return nil }
+        let expected: URL
+        switch providerID {
         case "agy":
-            return (2...4).first { number in
-                path == canonical(home.appendingPathComponent("AntigravityProfiles/\(number)/data").path)
-            }
+            expected = AccountProfiles.antigravityDirectory(for: number).appendingPathComponent("data")
         case "claude":
-            return path == canonical(home.appendingPathComponent("Library/Application Support/Claude 2/Desktop").path)
-                ? 2 : nil
+            expected = AccountProfiles.claudeDirectory(for: number).appendingPathComponent("Desktop")
         case "codex":
-            return path == secondChatGPTPath ? 2 : nil
+            expected = AccountProfiles.chatGPTDirectory(for: number).appendingPathComponent("Desktop")
         default:
             return nil
         }
+        return path == canonical(expected.path) ? number : nil
     }
 
     private static func canonical(_ path: String) -> String {
