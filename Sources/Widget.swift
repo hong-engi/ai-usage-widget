@@ -214,12 +214,13 @@ struct Provider: Identifiable {
         return visible.sorted { $0.displayOrder < $1.displayOrder }
     }
 
-    func availableFiveHourQuota(_ reading: Reading?, at now: Date) -> Quota? {
+    func compactQuotas(_ reading: Reading?, at now: Date) -> (fiveHour: Quota, weekly: Quota)? {
         guard reading?.status == "ok" else { return nil }
         let windows = displayWindows(reading, at: now).filter { ($0.isWeekly || $0.isFiveHour) && !$0.isExpired(at: now) }
-        guard windows.contains(where: { $0.isWeekly && $0.percent != nil }),
+        guard let fiveHour = windows.first(where: { $0.isFiveHour && $0.percent != nil }),
+              let weekly = windows.first(where: { $0.isWeekly && $0.percent != nil }),
               !windows.contains(where: { $0.isDepleted(at: now) }) else { return nil }
-        return windows.first { $0.isFiveHour && $0.percent != nil }
+        return (fiveHour, weekly)
     }
 
     private func antigravityWindows(_ windows: [Quota], at now: Date) -> [Quota] {
@@ -594,7 +595,8 @@ struct DesktopWidget: View {
     private struct CompactAccount: Identifiable {
         let provider: Provider
         let number: Int
-        let window: Quota
+        let fiveHour: Quota
+        let weekly: Quota
         var id: String { "\(provider.id)\(number)" }
         var name: String { provider.accountName(number) }
     }
@@ -807,7 +809,7 @@ struct DesktopWidget: View {
         let value = quota.value(at: .now)
         let ultra = number == Self.ultraDuetNumber
         let iconPath = "/Applications/Claude Duet.app"
-        return VStack(spacing: 3) {
+        return VStack(spacing: 1) {
             Button {
                 editDuetCredit(number, label: label, cents: cents)
             } label: {
@@ -830,6 +832,7 @@ struct DesktopWidget: View {
             .accessibilityValue(value)
             .help("\(label) · 남은 크레딧 \(value)")
 
+            compactWeeklyQuota(quota, label: label)
             accountButtons(Provider.duet.accountName(number), provider: .duet, number: number,
                            displayName: label, compact: true)
         }
@@ -841,11 +844,11 @@ struct DesktopWidget: View {
             provider.numbers.compactMap { number in
                 let key = "\(provider.id)\(number)"
                 guard !manuallyDepletedAccounts.contains(key),
-                      let window = provider.availableFiveHourQuota(model.data[key], at: now),
+                      let quotas = provider.compactQuotas(model.data[key], at: now),
                       model.runningAccounts.contains(key) || model.openingAccounts.contains(key)
                         || provider.canOpen
                 else { return nil }
-                return CompactAccount(provider: provider, number: number, window: window)
+                return CompactAccount(provider: provider, number: number, fiveHour: quotas.fiveHour, weekly: quotas.weekly)
             }
         }
     }
@@ -854,11 +857,11 @@ struct DesktopWidget: View {
         let provider = account.provider
         let identity = accountIdentity(account.id, provider: provider)
         let label = identity.name.isEmpty ? account.name : "\(account.name) · \(identity.name)"
-        let window = account.window
+        let window = account.fiveHour
         let appPath = provider.applicationURL.path
         let iconPath = FileManager.default.fileExists(atPath: appPath) ? appPath : provider.launcherURL(for: account.number).path
         let icon = NSWorkspace.shared.icon(forFile: iconPath)
-        return VStack(spacing: 3) {
+        return VStack(spacing: 1) {
             quotaTimeline(window) { now, countdown in
                 let value = window.value(at: now, rounding: provider.percentRounding)
                 let resetRemaining = countdown?.text(at: now, onlyWhenVisible: false)
@@ -875,9 +878,40 @@ struct DesktopWidget: View {
                 .accessibilityValue(value)
                 .help("\(label) · 5시간 \(value)\(reset)")
             }
+            compactWeeklyQuota(account.weekly, label: label)
             accountButtons(account.name, provider: provider, number: account.number, displayName: label, compact: true)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func compactWeeklyQuota(_ weekly: Quota, label: String) -> some View {
+        quotaTimeline(weekly) { now, countdown in
+            let expired = weekly.isExpired(at: now)
+            let percent = expired ? nil : weekly.percent
+            let value = percent.map { ($0 / 100).formatted(.percent.precision(.fractionLength(0...2))) }
+                ?? (expired ? "갱신 대기" : "정보 없음")
+            let tint = remainingColor(percent, expired: expired)
+            Group {
+                if let percent {
+                    let fraction = min(max(percent / 100, 0), 1)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(tint.opacity(0.28))
+                        if fraction > 0 {
+                            Capsule().fill(tint).frame(width: 38 * fraction)
+                        }
+                    }
+                } else {
+                    Capsule().strokeBorder(dim.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                }
+            }
+            .frame(width: 38, height: 4)
+            .frame(width: 60, height: 10)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(label) 주간 남은 한도")
+            .accessibilityValue(value)
+            .help(summaryHelp(weekly, title: "\(label) · 주간", value: value, at: now, countdown: countdown))
+        }
     }
 
     private func quotaRing<Icon: View>(_ percent: Double?, timeRemaining: Double?, accent: Color? = nil,
