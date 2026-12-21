@@ -38,6 +38,17 @@ enum AccountProfiles {
     }
 
     @MainActor
+    static func focus(_ app: NSRunningApplication, for id: String, number: Int, applicationURL: URL) async -> Bool {
+        if await AccountProcesses.focus(app) { return true }
+        guard id == "agy", !app.isTerminated else { return false }
+
+        // Antigravity can stay running with all its windows closed. Its single-instance
+        // handler opens a window in the process that owns the requested profile.
+        try? await launch(id, number: number, applicationURL: applicationURL)
+        return await AccountProcesses.focus(app)
+    }
+
+    @MainActor
     static func launch(_ id: String, number: Int, applicationURL: URL) async throws {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true

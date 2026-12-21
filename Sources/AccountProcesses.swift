@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Darwin
 
 @MainActor
@@ -36,31 +37,85 @@ enum AccountProcesses {
     }
 
     static func focus(_ app: NSRunningApplication) async -> Bool {
+        guard !app.isTerminated else { return false }
         if app.isHidden { _ = app.unhide() }
-        let options: NSApplication.ActivationOptions = [.activateAllWindows]
-        if app.isActive { return app.activate(options: options) }
 
-        // Clicks in the nonactivating panel can leave another app in front.
-        if !NSApp.isActive {
+        // The widget's nonactivating panel can receive clicks while another app owns focus.
+        if !app.isActive && !NSApp.isActive {
             NSApp.activate()
             for _ in 0..<10 {
-                if NSApp.isActive || app.isTerminated { break }
+                if NSApp.isActive || app.isActive || app.isTerminated { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
         }
         guard !app.isTerminated else { return false }
         if NSApp.isActive {
             NSApp.yieldActivation(to: app)
-            _ = app.activate(from: .current, options: options)
-        } else {
-            _ = app.activate(options: options)
         }
-        for _ in 0..<10 {
-            if app.isActive { return true }
-            if app.isTerminated { return false }
+        // Bring the selected process's key and main windows forward, even with sibling profiles running.
+        _ = app.activate(options: [])
+
+        let pid = app.processIdentifier
+        // A minimized app may never become frontmost until it has a window again.
+        var sentReopen = false
+        for attempt in 0..<40 {
+            guard !app.isTerminated else { return false }
+            let visible = hasVisibleWindow(for: pid)
+            if visible && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                return true
+            }
+            if attempt == 5 || attempt == 15 {
+                if !visible && !sentReopen {
+                    let restored = attempt == 5 && AXIsProcessTrusted() && restoreMinimizedWindow(for: pid)
+                    if !restored {
+                        reopen(pid)
+                        sentReopen = true
+                    }
+                }
+                _ = app.activate(options: [])
+            }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        return app.isActive
+        return !app.isTerminated && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            && hasVisibleWindow(for: pid)
+    }
+
+    // Send the Dock-style reopen event to this instance only. Sibling profiles share a bundle ID.
+    private static func reopen(_ pid: pid_t) {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        _ = try? event.sendEvent(options: [.noReply, .neverInteract], timeout: 1)
+    }
+
+    private static func hasVisibleWindow(for pid: pid_t) -> Bool {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let normalLevel = Int(CGWindowLevelForKey(.normalWindow))
+        return windows.contains { window in
+            window[kCGWindowOwnerPID as String] as? pid_t == pid
+                && window[kCGWindowLayer as String] as? Int == normalLevel
+                && (window[kCGWindowAlpha as String] as? Double ?? 0) > 0
+        }
+    }
+
+    private static func restoreMinimizedWindow(for pid: pid_t) -> Bool {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.2)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return false }
+        for window in windows {
+            var minimized: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success,
+               minimized as? Bool == true,
+               AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                return true
+            }
+        }
+        return false
     }
 
     private static func profileNumber(_ arguments: [String], providerID: String, secondChatGPTPath: String?) -> Int? {

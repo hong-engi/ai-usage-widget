@@ -307,7 +307,8 @@ final class UsageModel: ObservableObject {
             return
         }
         if let running = AccountProcesses.runningAccounts(for: [provider])[key] {
-            if await AccountProcesses.focus(running) { return }
+            if await AccountProfiles.focus(running, for: provider.id, number: number,
+                                           applicationURL: provider.applicationURL) { return }
             guard running.isTerminated else {
                 showAccountError("\(provider.accountName(number)) 창을 앞으로 가져올 수 없습니다.")
                 return
@@ -1505,10 +1506,12 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let refreshInterval: TimeInterval = 300
     private static let frameAutosaveName = "AIUsageWidgetWindow"
     private static let minimumExpandedWidth: CGFloat = 340
-    private static let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     private let model = UsageModel()
     private var panel: NSPanel!
     private var statusItem: NSStatusItem!
+    private let statusMenu = NSMenu()
+    private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var timer: Timer?
     private var pinItem: NSMenuItem!
     private var showItem: NSMenuItem!
@@ -1537,15 +1540,14 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         panel.contentMinSize = NSSize(width: Self.minimumExpandedWidth, height: 1)
-        panel.level = model.isPinned ? .floating : Self.desktopLevel
+        panel.level = .floating
         panel.setFrameAutosaveName(Self.frameAutosaveName)
-        panel.orderFrontRegardless()
 
-        let menu = NSMenu()
+        let menu = statusMenu
         menu.delegate = self
-        showItem = menu.addItem(withTitle: "바탕화면 위젯 숨기기", action: #selector(toggleWindow), keyEquivalent: "")
+        showItem = menu.addItem(withTitle: "위젯 숨기기", action: #selector(toggleWindow), keyEquivalent: "")
         pinItem = menu.addItem(withTitle: "항상 위에 표시", action: #selector(togglePin), keyEquivalent: "")
         menu.addItem(withTitle: "계정 추가…", action: #selector(addAccount), keyEquivalent: "n")
         quotaAlertItem = menu.addItem(withTitle: "사용량 알림 (10% 미만 및 5시간 재충전)", action: #selector(toggleQuotaAlerts), keyEquivalent: "")
@@ -1555,7 +1557,12 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in menu.items where !item.isSeparatorItem { item.target = self }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "AI 사용량")
-        statusItem.menu = menu
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "AI 사용량 · 우클릭으로 메뉴 열기"
+        }
         let timer = Timer(fire: .now.addingTimeInterval(Self.refreshInterval),
                           interval: Self.refreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.model.refresh() }
@@ -1568,20 +1575,71 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        showItem.title = panel.isVisible ? "바탕화면 위젯 숨기기" : "바탕화면 위젯 보이기"
+        showItem.title = panel.isVisible ? "위젯 숨기기" : "위젯 보이기"
         pinItem.state = model.isPinned ? .on : .off
         quotaAlertItem.state = model.quotaNotifications.isEnabled ? .on : .off
     }
 
+    @objc private func statusClicked(_ button: NSStatusBarButton) {
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+        } else {
+            toggleWindow()
+        }
+    }
+
     @objc private func toggleWindow() {
-        if panel.isVisible { panel.orderOut(nil) }
-        else { panel.orderFrontRegardless() }
+        if panel.isVisible {
+            hidePanel()
+            return
+        }
+        if let button = statusItem.button, let window = button.window, let screen = window.screen {
+            let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+            let bounds = screen.visibleFrame
+            let top = min(bounds.maxY, icon.minY) - 4
+            let width = min(panel.frame.width, bounds.width)
+            let height = min(panel.frame.height, top - bounds.minY)
+            let left = min(max(bounds.minX, icon.midX - width / 2), bounds.maxX - width)
+            panel.setFrame(NSRect(x: left, y: top - height, width: width, height: height), display: false)
+        }
+        model.refreshRunningAccounts()
+        panel.orderFrontRegardless()
+        updateClickMonitors()
+    }
+
+    private func dismissForOutsideClick() {
+        // macOS may deliver a status item click through a separate menu bar window.
+        if let window = statusItem.button?.window, window.frame.contains(NSEvent.mouseLocation) { return }
+        hidePanel()
+    }
+
+    private func hidePanel() {
+        panel.orderOut(nil)
+        updateClickMonitors()
+    }
+
+    private func updateClickMonitors() {
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+        outsideClickMonitor = nil
+        localClickMonitor = nil
+        guard panel.isVisible, !model.isPinned else { return }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            self?.dismissForOutsideClick()
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            if let self, let window = event.window, window !== self.panel, window !== self.statusItem.button?.window {
+                self.dismissForOutsideClick()
+            }
+            return event
+        }
     }
 
     @objc private func togglePin() {
         model.togglePin()
-        panel.level = model.isPinned ? .floating : Self.desktopLevel
-        panel.orderFrontRegardless()
+        updateClickMonitors()
     }
 
     private func fitContentSize(_ contentSize: CGSize) {

@@ -18,7 +18,7 @@ struct ProfileLauncher {
             guard number > 1 else { return }
             let url = URL(fileURLWithPath: "/Applications/\(title).app")
             if let app = AccountProcesses.runningAccounts(for: service, in: url)[number] {
-                if await AccountProcesses.focus(app) { return }
+                if await AccountProfiles.focus(app, for: service, number: number, applicationURL: url) { return }
                 if !app.isTerminated { throw CocoaError(.executableLoad) }
             }
             try await AccountProfiles.launch(service, number: number, applicationURL: url)
