@@ -811,7 +811,8 @@ struct DesktopWidget: View {
     }
 
     private func compactDuetAccount(_ number: Int, cents: Int?) -> some View {
-        let label = "Claude Duet \(duetIdentity(number).name)"
+        let identity = duetIdentity(number)
+        let label = "Claude Duet \(identity.name)"
         let quota = duetQuota(cents, reset: DuetProfiles.nextReset(for: number, after: .now))
         let value = quota.value(at: .now)
         let ultra = number == Self.ultraDuetNumber
@@ -821,7 +822,9 @@ struct DesktopWidget: View {
                 editDuetCredit(number, label: label, cents: cents)
             } label: {
                 quotaTimeline(quota) { now, countdown in
-                    quotaRing(quota.percent, timeRemaining: quota.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil) {
+                    quotaRing(quota.percent, timeRemaining: quota.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil,
+                              help: quotaHelp(quota, at: now, countdown: countdown),
+                              iconHelp: identity.email.isEmpty ? label : identity.email) {
                         if FileManager.default.fileExists(atPath: iconPath) {
                             Image(nsImage: NSWorkspace.shared.icon(forFile: iconPath))
                                 .resizable()
@@ -832,7 +835,6 @@ struct DesktopWidget: View {
                                 .font(.system(size: 14, weight: .medium))
                         }
                     }
-                    .help(summaryHelp(quota, title: "\(label) · 주간", value: value, at: now, countdown: countdown))
                 }
             }
             .buttonStyle(.plain)
@@ -871,8 +873,9 @@ struct DesktopWidget: View {
         let icon = NSWorkspace.shared.icon(forFile: iconPath)
         return VStack(spacing: 1) {
             quotaTimeline(window) { now, countdown in
-                let value = window.value(at: now, rounding: provider.percentRounding)
-                quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil) {
+                let help = quotaHelp(window, at: now, countdown: countdown)
+                quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil,
+                          help: help, iconHelp: identity.email.isEmpty ? label : identity.email) {
                     Image(nsImage: icon)
                         .resizable()
                         .scaledToFit()
@@ -881,8 +884,8 @@ struct DesktopWidget: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(label) 5시간")
-                .accessibilityValue(value)
-                .help(summaryHelp(window, title: "\(label) · 5시간", value: value, at: now, countdown: countdown))
+                .accessibilityValue(window.value(at: now, rounding: provider.percentRounding))
+                .accessibilityHint(help)
             }
             compactWeeklyQuota(account.weekly, label: label)
             accountButtons(account.name, provider: provider, number: account.number, displayName: label, compact: true)
@@ -924,11 +927,12 @@ struct DesktopWidget: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(label) 주간 남은 한도")
             .accessibilityValue(value)
-            .help(summaryHelp(weekly, title: "\(label) · 주간", value: value, at: now, countdown: countdown))
+            .help(quotaHelp(weekly, at: now, countdown: countdown))
         }
     }
 
     private func quotaRing<Icon: View>(_ percent: Double?, timeRemaining: Double?, accent: Color? = nil,
+                                      help: String, iconHelp: String,
                                       @ViewBuilder icon: () -> Icon) -> some View {
         let tint = remainingColor(percent, expired: false)
         let sweep = 250.0
@@ -951,10 +955,15 @@ struct DesktopWidget: View {
                     .offset(y: -13.5)
                     .rotationEffect(.degrees(sweep * (timeRemaining - 0.5)))
             }
-            icon()
         }
         .frame(width: 30, height: 30)
         .contentShape(Circle())
+        .help(help)
+        .overlay {
+            icon()
+                .contentShape(Rectangle())
+                .help(iconHelp)
+        }
     }
 
     @ViewBuilder
@@ -1383,18 +1392,16 @@ struct DesktopWidget: View {
             .frame(minHeight: 31, alignment: .topTrailing)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
-            .help(summaryHelp(window, title: title, value: value, at: now, countdown: countdown))
+            .help(quotaHelp(window, at: now, countdown: countdown))
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func summaryHelp(_ window: Quota, title: String, value: String, at now: Date,
-                             countdown: ResetCountdown?) -> String {
-        if window.isExpired(at: now) { return "\(title) · \(value)" }
+    private func quotaHelp(_ window: Quota, at now: Date, countdown: ResetCountdown?) -> String {
+        if window.isExpired(at: now) { return window.value(at: now) }
         let usage = window.usedValue.map { "사용량 \($0)" } ?? "사용량 정보 없음"
-        let remaining = window.remaining == nil ? "" : " · 남은 한도 \(value)"
-        let reset = countdown?.text(at: now, onlyWhenVisible: false).map { "초기화까지 \($0)" } ?? "초기화 시각 없음"
-        return "\(title) · \(usage)\(remaining)\n\(reset)"
+        guard let time = countdown?.text(at: now, onlyWhenVisible: false) else { return usage }
+        return "\(usage) · 남은 시간 \(time)"
     }
 
     private func detail(_ window: Quota, source: String?, provider: Provider) -> some View {
@@ -1427,7 +1434,7 @@ struct DesktopWidget: View {
                 }
             }
             .contentShape(Rectangle())
-            .help(summaryHelp(window, title: window.title, value: value, at: now, countdown: countdown))
+            .help(quotaHelp(window, at: now, countdown: countdown))
         }
     }
 
