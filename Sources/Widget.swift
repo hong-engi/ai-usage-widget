@@ -78,7 +78,7 @@ private struct ResetCountdown: TimelineSchedule {
         if window.isFiveHour {
             visibilityInterval = 3_600
         } else {
-            visibilityInterval = window.isLow ? .infinity : 86_400
+            visibilityInterval = window.isLow ? .infinity : (window.isWeekly ? 3 : 1) * 86_400
         }
     }
 
@@ -820,7 +820,7 @@ struct DesktopWidget: View {
             Button {
                 editDuetCredit(number, label: label, cents: cents)
             } label: {
-                quotaTimeline(quota) { now, _ in
+                quotaTimeline(quota) { now, countdown in
                     quotaRing(quota.percent, timeRemaining: quota.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil) {
                         if FileManager.default.fileExists(atPath: iconPath) {
                             Image(nsImage: NSWorkspace.shared.icon(forFile: iconPath))
@@ -832,12 +832,12 @@ struct DesktopWidget: View {
                                 .font(.system(size: 14, weight: .medium))
                         }
                     }
+                    .help(summaryHelp(quota, title: "\(label) · 주간", value: value, at: now, countdown: countdown))
                 }
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(label) 사용한 크레딧 입력")
             .accessibilityValue(value)
-            .help("\(label) · 남은 크레딧 \(value)")
 
             compactWeeklyQuota(quota, label: label)
             accountButtons(Provider.duet.accountName(number), provider: .duet, number: number,
@@ -872,8 +872,6 @@ struct DesktopWidget: View {
         return VStack(spacing: 1) {
             quotaTimeline(window) { now, countdown in
                 let value = window.value(at: now, rounding: provider.percentRounding)
-                let resetRemaining = countdown?.text(at: now, onlyWhenVisible: false)
-                let reset = resetRemaining.map { " · 초기화까지 \($0)" } ?? ""
                 quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil) {
                     Image(nsImage: icon)
                         .resizable()
@@ -884,7 +882,7 @@ struct DesktopWidget: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(label) 5시간")
                 .accessibilityValue(value)
-                .help("\(label) · 5시간 \(value)\(reset)")
+                .help(summaryHelp(window, title: "\(label) · 5시간", value: value, at: now, countdown: countdown))
             }
             compactWeeklyQuota(account.weekly, label: label)
             accountButtons(account.name, provider: provider, number: account.number, displayName: label, compact: true)
@@ -1078,6 +1076,7 @@ struct DesktopWidget: View {
                                 .font(.system(size: 11, weight: .medium))
                                 .padding(5)
                                 .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                                .help("사용한 크레딧 입력")
                         } else {
                             HStack(spacing: 3) {
                                 summary(quota, provider: .duet)
@@ -1090,7 +1089,6 @@ struct DesktopWidget: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(label) 사용한 크레딧 입력")
                     .accessibilityValue(quota.value(at: .now))
-                    .help("\(label) · 남은 크레딧 \(quota.value(at: .now))")
                     accountButtons(Provider.duet.accountName(number), provider: .duet, number: number,
                                    displayName: label, compact: true, depleted: depleted)
                 }
@@ -1403,11 +1401,12 @@ struct DesktopWidget: View {
         quotaTimeline(window) { now, countdown in
             let expired = window.isExpired(at: now)
             let color = remainingColor(window.percent, expired: expired)
+            let value = window.value(at: now, rounding: provider.percentRounding)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(window.title).font(.system(size: 11)).lineLimit(2)
                     Spacer()
-                    Text(window.value(at: now, rounding: provider.percentRounding))
+                    Text(value)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(color)
                 }
@@ -1421,13 +1420,14 @@ struct DesktopWidget: View {
                         if let visibleCountdown = countdown?.text(at: now) {
                             Spacer()
                             countdownLabel(visibleCountdown)
-                                .help("초기화까지 \(visibleCountdown)")
                         }
                     }
                 } else if window.isLow || source == "Claude Desktop" {
                     Text("초기화 시각 없음").font(.system(size: 10)).foregroundStyle(dim)
                 }
             }
+            .contentShape(Rectangle())
+            .help(summaryHelp(window, title: window.title, value: value, at: now, countdown: countdown))
         }
     }
 
@@ -1539,6 +1539,8 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        // The panel never activates the app, and AppKit suppresses tooltips in inactive apps by default.
+        panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         panel.contentMinSize = NSSize(width: Self.minimumExpandedWidth, height: 1)
@@ -1711,6 +1713,8 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 struct WidgetMain {
     @MainActor
     static func main() {
+        // Milliseconds. The system default of about two seconds is slow for a glance at the gauges.
+        UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 300])
         let application = NSApplication.shared
         let controller = WidgetApp()
         application.delegate = controller
