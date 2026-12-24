@@ -1869,6 +1869,7 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 struct WidgetMain {
     @MainActor
     static func main() {
+        AccountProcesses.resetInheritedEnvironment()
         // Milliseconds. The system default of about two seconds is slow for a glance at the gauges.
         UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 300])
         let application = NSApplication.shared

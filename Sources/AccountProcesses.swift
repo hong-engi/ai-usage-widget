@@ -4,6 +4,19 @@ import Darwin
 
 @MainActor
 enum AccountProcesses {
+    /// Restores the environment Finder would provide. `open` passes on the caller's variables, so a widget
+    /// started from an agent's shell would otherwise look up every login under that agent's HOME.
+    static func resetInheritedEnvironment() {
+        let kept: Set = ["USER", "LOGNAME", "SHELL", "LANG", "SSH_AUTH_SOCK", "SECURITYSESSIONID",
+                         "XPC_FLAGS", "XPC_SERVICE_NAME", "__CFBundleIdentifier", "__CF_USER_TEXT_ENCODING"]
+        for key in ProcessInfo.processInfo.environment.keys where !kept.contains(key) {
+            unsetenv(key)
+        }
+        if let home = getpwuid(getuid())?.pointee.pw_dir { setenv("HOME", home, 1) }
+        setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
+        setenv("TMPDIR", NSTemporaryDirectory(), 1)
+    }
+
     static func runningAccounts(for providerID: String, in applicationURL: URL) -> [Int: NSRunningApplication] {
         guard let bundle = Bundle(url: applicationURL),
               let identifier = bundle.bundleIdentifier else { return [:] }
