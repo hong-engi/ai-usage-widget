@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 struct Quota: Decodable {
@@ -16,15 +17,6 @@ struct Quota: Decodable {
     var isWeekly: Bool { title == "주간" || title.hasSuffix(" · 주간") }
     var isFiveHour: Bool { title == "5시간" || title.hasSuffix(" · 5시간") }
     var remaining: Double? { percent ?? amount }
-    var usedValue: String? {
-        if let percent {
-            return (1 - percent / 100).formatted(.percent.precision(.fractionLength(0...2)))
-        }
-        if let amount, let limit, amount <= limit {
-            return (limit - amount).formatted(.number.precision(.fractionLength(0...1)))
-        }
-        return nil
-    }
     var displayOrder: Int {
         if isWeekly { return 0 }
         if isFiveHour { return 1 }
@@ -270,8 +262,9 @@ final class UsageModel: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var error: String?
     @Published private(set) var isPinned = UserDefaults.standard.bool(forKey: "alwaysOnTop")
-    @Published private(set) var isCollapsed = false
+    @Published private(set) var isCollapsed = true
     let quotaNotifications = QuotaNotifications()
+    private(set) var quotaHistory = QuotaHistory.load()
     private var accountEditor: NSWindow?
     private var refreshPending = false
     @Published private(set) var runningAccounts: Set<String> = []
@@ -430,7 +423,7 @@ final class UsageModel: ObservableObject {
 
     func showDuetCreditEditor(account: String, cents: Int?, save: @escaping (Int) -> Void) {
         let spent = cents.map { DuetCredit.limit - $0 }
-        showEditor(title: "\(account) 사용한 크레딧", size: NSSize(width: 310, height: 128)) { close in
+        showEditor(title: "\(account) 사용한 크레딧", size: NSSize(width: 310, height: 166)) { close in
             DuetCreditEditorView(usedAmount: spent.map(DuetCredit.input) ?? "", cancel: close) { usedCents in
                 save(DuetCredit.limit - usedCents)
                 close()
@@ -498,7 +491,14 @@ final class UsageModel: ObservableObject {
                 case .success(let data):
                     self.applyReadings(data)
                     self.error = nil
-                    self.quotaNotifications.check(self.data)
+                    if self.quotaHistory.record(self.data, at: .now) {
+                        do {
+                            try self.quotaHistory.save()
+                        } catch {
+                            NSLog("Could not save quota history: %@", error.localizedDescription)
+                        }
+                    }
+                    self.quotaNotifications.check(self.data, removedProfiles: self.removedProfiles)
                 case .failure(let error):
                     self.error = (error as? CollectionError) == .timedOut
                         ? "조회 응답 시간 초과" : "이번 조회가 실패했습니다."
@@ -580,6 +580,17 @@ private struct DuetCreditEditorView: View {
                 Text("/ \(DuetCredit.dollars(DuetCredit.limit))")
                     .foregroundStyle(.secondary)
             }
+            HStack(spacing: 8) {
+                let base = usedAmount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : usedCents
+                ForEach([500, 1_000, 5_000], id: \.self) { increment in
+                    Button("+\(DuetCredit.dollars(increment))") {
+                        if let base {
+                            usedAmount = DuetCredit.input(min(base + increment, DuetCredit.limit))
+                        }
+                    }
+                    .disabled(base.map { $0 >= DuetCredit.limit } ?? true)
+                }
+            }
             HStack {
                 Button("사용 $0 저장") { save(0) }
                 Spacer()
@@ -593,7 +604,7 @@ private struct DuetCreditEditorView: View {
             }
         }
         .padding(20)
-        .frame(width: 310, height: 128)
+        .frame(width: 310, height: 166)
         .onAppear { amountFocused = true }
     }
 }
@@ -680,8 +691,8 @@ struct DesktopWidget: View {
     private var expandedAccounts: some View {
         let credits = duetCredits
         let now = Date.now
-        let resets = Set(credits.values.map(\.resetsAt)).filter { $0 > now }.sorted()
-        return TimelineView(.explicit([now] + resets)) { context in
+        return TimelineView(.explicit([now] + upcomingChanges(after: now, credits: credits))) { context in
+            let scores = recommendationScores(compactAccounts(at: context.date), at: context.date)
             let active = activeDuetProfiles(at: context.date, credits: credits)
             let depleted = configuredDuetProfiles(credits).filter { !active.contains($0) }
             let balances = credits.compactMapValues { $0.remaining(at: context.date) }
@@ -690,16 +701,16 @@ struct DesktopWidget: View {
                     if Provider.all.allSatisfy({ visibleAccounts($0).isEmpty }) && active.isEmpty && depleted.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("아직 연결된 계정이 없습니다.").foregroundStyle(dim)
-                            Button("계정 추가") { model.showAccountSetup() }
-                                .buttonStyle(.borderedProminent)
+                            Text("메뉴 막대 아이콘을 우클릭해 계정을 추가하세요.")
+                                .font(.caption).foregroundStyle(dim)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     ForEach(Provider.all) { provider in
-                        section(for: provider)
+                        section(for: provider, scores: scores)
                     }
                     if !active.isEmpty {
-                        duetSection(active, depleted: false, balances: balances)
+                        duetSection(sortedDuets(active, credits: credits, at: context.date), depleted: false, balances: balances)
                     }
                     depletedSection(duetProfiles: depleted, duetBalances: balances)
                 }
@@ -734,13 +745,6 @@ struct DesktopWidget: View {
         let refreshHelp = model.error ?? "지금 새로고침"
         let refreshIcon = model.error == nil ? "arrow.clockwise" : "exclamationmark.circle"
         return HStack(spacing: model.isCollapsed ? 2 : 8) {
-            Button { model.showAccountSetup() } label: {
-                Image(systemName: "person.badge.plus")
-                    .frame(width: size, height: size)
-                    .contentShape(Rectangle())
-            }
-            .help("계정 추가")
-            .accessibilityLabel("계정 추가")
             let collapseHelp = model.isCollapsed ? "위젯 펼치기" : "위젯 접기"
             Button(action: model.toggleCollapsed) {
                 Image(systemName: model.isCollapsed ? "chevron.down" : "chevron.up")
@@ -775,13 +779,14 @@ struct DesktopWidget: View {
     private var compactBar: some View {
         let now = Date.now
         let credits = duetCredits
-        let resets = model.data.values.flatMap { $0.windows ?? [] }
-            .filter { $0.isWeekly || $0.isFiveHour }
-            .compactMap(\.resetDate)
-        let nextChanges = Set(resets + credits.values.map(\.resetsAt)).filter { $0 > now }.sorted()
-        return TimelineView(.explicit([now] + nextChanges)) { context in
-            let accounts = compactAccounts(at: context.date)
-            let duets = activeDuetProfiles(at: context.date, credits: credits)
+        return TimelineView(.explicit([now] + upcomingChanges(after: now, credits: credits))) { context in
+            let candidates = compactAccounts(at: context.date)
+            let scores = recommendationScores(candidates, at: context.date)
+            let accounts = Provider.all.flatMap { provider in
+                sortedByScore(candidates.filter { $0.provider.id == provider.id }) { scores[$0.id] }
+            }
+            let duets = sortedDuets(activeDuetProfiles(at: context.date, credits: credits),
+                                    credits: credits, at: context.date)
             ScrollView(.horizontal) {
                 HStack(spacing: 5) {
                     if !duets.isEmpty {
@@ -818,24 +823,23 @@ struct DesktopWidget: View {
         let ultra = number == Self.ultraDuetNumber
         let iconPath = "/Applications/Claude Duet.app"
         return VStack(spacing: 1) {
+            compactUltraLabel(ultra)
             Button {
                 editDuetCredit(number, label: label, cents: cents)
             } label: {
-                quotaTimeline(quota) { now, countdown in
-                    quotaRing(quota.percent, timeRemaining: quota.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil,
-                              help: quotaHelp(quota, at: now, countdown: countdown),
-                              iconHelp: identity.email.isEmpty ? label : identity.email) {
-                        if FileManager.default.fileExists(atPath: iconPath) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: iconPath))
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 18, height: 18)
-                        } else {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 14, weight: .medium))
-                        }
+                compactAccountIcon(ultra: ultra) {
+                    if FileManager.default.fileExists(atPath: iconPath) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: iconPath))
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                    } else {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 14, weight: .medium))
                     }
                 }
+                .contentShape(Rectangle())
+                .help(identity.email.isEmpty ? label : identity.email)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(label) 사용한 크레딧 입력")
@@ -846,6 +850,73 @@ struct DesktopWidget: View {
                            displayName: label, compact: true)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func upcomingChanges(after now: Date, credits: [Int: DuetCredit]) -> [Date] {
+        let resets = model.data.values.flatMap { reading in
+            (reading.windows ?? []).compactMap(\.resetDate)
+        }
+        let freshnessDeadlines = model.data.values.compactMap {
+            $0.observedDate?.addingTimeInterval(1801)
+        }
+        return Set(resets + freshnessDeadlines + credits.values.map(\.resetsAt)).filter { $0 > now }.sorted()
+    }
+
+    private func recommendationScores(_ accounts: [CompactAccount], at now: Date) -> [String: Double] {
+        var scores: [String: Double] = [:]
+        for account in accounts {
+            guard model.data[account.id]?.isStale(at: now) == false,
+                  !account.provider.displayWindows(model.data[account.id], at: now).contains(where: { $0.isDepleted(at: now) }),
+                  let short = account.fiveHour.percent, let weekly = account.weekly.percent,
+                  short.isFinite, weekly.isFinite else { continue }
+            let urgency = account.fiveHour.remainingTimeFraction(at: now).map { 1 - $0 } ?? 0
+            scores[account.id] = min(short, weekly) * (1 + 0.25 * urgency)
+        }
+        return scores
+    }
+
+    private func sortedByScore<Item>(_ items: [Item], score: (Item) -> Double?) -> [Item] {
+        items.map { (item: $0, score: score($0) ?? -1) }
+            .sorted { $0.score > $1.score }
+            .map(\.item)
+    }
+
+    private func sortedDuets(_ numbers: [Int], credits: [Int: DuetCredit], at now: Date) -> [Int] {
+        sortedByScore(numbers) { number in
+            guard let cents = credits[number]?.remaining(at: now), cents > 0 else { return nil }
+            let quota = duetQuota(cents, reset: DuetProfiles.nextReset(for: number, after: now))
+            let urgency = quota.remainingTimeFraction(at: now).map { 1 - $0 } ?? 0
+            return Double(cents) * (1 + 0.25 * urgency)
+        }
+    }
+
+    private func accountBackground(ultra: Bool, depleted: Bool) -> Color {
+        ultra ? ultraAccent.opacity(depleted ? 0.05 : 0.12) : .white.opacity(depleted ? 0.022 : 0.055)
+    }
+
+    private func compactUltraLabel(_ ultra: Bool) -> some View {
+        Text("ULTRA")
+            .font(.system(size: 8, weight: .heavy))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 4)
+            .frame(height: 12)
+            .background(ultraAccent, in: Capsule())
+            .opacity(ultra ? 1 : 0)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+
+    private func compactAccountIcon<Icon: View>(ultra: Bool, @ViewBuilder icon: () -> Icon) -> some View {
+        let border = RoundedRectangle(cornerRadius: 8)
+        return icon()
+            .frame(width: 34, height: 34)
+            .background(ultra ? ultraAccent.opacity(0.24) : Color.clear, in: border)
+            .overlay {
+                if ultra {
+                    border.strokeBorder(ultraAccent, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
     }
 
     private func compactAccounts(at now: Date) -> [CompactAccount] {
@@ -866,41 +937,43 @@ struct DesktopWidget: View {
         let provider = account.provider
         let identity = accountIdentity(account.id, provider: provider)
         let label = identity.name.isEmpty ? account.name : "\(account.name) · \(identity.name)"
-        let ultra = provider.isLabeledUltra(identities[account.id]?.name)
+        let ultra = provider.isLabeledUltra(identity.name)
         let window = account.fiveHour
         let appPath = provider.applicationURL.path
         let iconPath = FileManager.default.fileExists(atPath: appPath) ? appPath : provider.launcherURL(for: account.number).path
         let icon = NSWorkspace.shared.icon(forFile: iconPath)
         return VStack(spacing: 1) {
+            compactUltraLabel(ultra)
             quotaTimeline(window) { now, countdown in
-                let help = quotaHelp(window, at: now, countdown: countdown)
-                quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now), accent: ultra ? ultraAccent : nil,
-                          help: help, iconHelp: identity.email.isEmpty ? label : identity.email) {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 18, height: 18)
-                        .accessibilityHidden(true)
+                let help = quotaHelp(window, at: now, countdown: countdown, rounding: provider.percentRounding)
+                compactAccountIcon(ultra: ultra) {
+                    quotaRing(window.percent, timeRemaining: window.remainingTimeFraction(at: now),
+                              help: help, iconHelp: identity.email.isEmpty ? label : identity.email) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(label) 5시간")
                 .accessibilityValue(window.value(at: now, rounding: provider.percentRounding))
                 .accessibilityHint(help)
             }
-            compactWeeklyQuota(account.weekly, label: label)
+            compactWeeklyQuota(account.weekly, label: label, rounding: provider.percentRounding)
             accountButtons(account.name, provider: provider, number: account.number, displayName: label, compact: true)
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func compactWeeklyQuota(_ weekly: Quota, label: String) -> some View {
+    private func compactWeeklyQuota(_ weekly: Quota, label: String, rounding: FloatingPointRoundingRule = .down) -> some View {
         let barWidth: CGFloat = 38
         let barHeight: CGFloat = 4
         return quotaTimeline(weekly) { now, countdown in
             let expired = weekly.isExpired(at: now)
             let percent = expired ? nil : weekly.percent
-            let value = percent.map { ($0 / 100).formatted(.percent.precision(.fractionLength(0...2))) }
-                ?? (expired ? "갱신 대기" : "정보 없음")
+            let value = weekly.remaining == nil && !expired ? "정보 없음" : weekly.value(at: now, rounding: rounding)
             let tint = remainingColor(percent, expired: expired)
             Group {
                 if let percent {
@@ -927,11 +1000,11 @@ struct DesktopWidget: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(label) 주간 남은 한도")
             .accessibilityValue(value)
-            .help(quotaHelp(weekly, at: now, countdown: countdown))
+            .help(quotaHelp(weekly, at: now, countdown: countdown, rounding: rounding))
         }
     }
 
-    private func quotaRing<Icon: View>(_ percent: Double?, timeRemaining: Double?, accent: Color? = nil,
+    private func quotaRing<Icon: View>(_ percent: Double?, timeRemaining: Double?,
                                       help: String, iconHelp: String,
                                       @ViewBuilder icon: () -> Icon) -> some View {
         let tint = remainingColor(percent, expired: false)
@@ -943,9 +1016,6 @@ struct DesktopWidget: View {
                 .rotationEffect(.degrees(start))
         }
         return ZStack {
-            if let accent {
-                arc(1, color: accent.opacity(0.75), width: 1.5).padding(-1.25)
-            }
             arc(1, color: tint.opacity(0.26), width: 3).padding(1.5)
             if let percent, percent > 0 {
                 arc(min(percent / 100, 1), color: tint, width: 3).padding(1.5)
@@ -967,10 +1037,10 @@ struct DesktopWidget: View {
     }
 
     @ViewBuilder
-    private func section(for provider: Provider) -> some View {
+    private func section(for provider: Provider, scores: [String: Double]) -> some View {
         let rows = visibleAccounts(provider).filter { !isDepleted(provider, number: $0) }
         if !rows.isEmpty {
-            accountSection(provider, rows: rows)
+            accountSection(provider, rows: sortedByScore(rows) { scores["\(provider.id)\($0)"] })
         }
     }
 
@@ -1103,7 +1173,7 @@ struct DesktopWidget: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(ultra ? ultraAccent.opacity(depleted ? 0.05 : 0.12) : .white.opacity(depleted ? 0.022 : 0.055),
+                .background(accountBackground(ultra: ultra, depleted: depleted),
                             in: RoundedRectangle(cornerRadius: 8))
                 .contextMenu {
                     Button("프로필 관리") { model.showAccountSetup(provider: .duet, number: number) }
@@ -1188,6 +1258,7 @@ struct DesktopWidget: View {
         let isOpen = selected == key
         let identity = accountIdentity(key, provider: provider)
         let displayName = identity.name.isEmpty ? "계정 \(number)" : identity.name
+        let ultra = provider.isLabeledUltra(displayName)
         func toggleDetails() {
             withAnimation(.easeInOut(duration: 0.15)) {
                 selected = isOpen ? nil : key
@@ -1203,6 +1274,7 @@ struct DesktopWidget: View {
                                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                                     .font(.system(size: 8, weight: .semibold)).foregroundStyle(dim)
                                 Text(displayName).font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(ultra ? ultraAccent : .white)
                                     .lineLimit(1)
                             }
                             .frame(minHeight: 24)
@@ -1268,14 +1340,14 @@ struct DesktopWidget: View {
             if isOpen && !windows.isEmpty {
                 Divider().overlay(.white.opacity(0.1))
                 ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
-                    detail(window, source: reading?.source, provider: provider)
+                    detail(window, account: key, reading: reading, provider: provider)
                 }
             }
         }
         .opacity(contentOpacity)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(.white.opacity(fiveHourDepleted ? 0.022 : 0.055), in: RoundedRectangle(cornerRadius: 8))
+        .background(accountBackground(ultra: ultra, depleted: fiveHourDepleted), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .onTapGesture(perform: toggleDetails)
         .contextMenu {
@@ -1392,19 +1464,21 @@ struct DesktopWidget: View {
             .frame(minHeight: 31, alignment: .topTrailing)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
-            .help(quotaHelp(window, at: now, countdown: countdown))
+            .help(quotaHelp(window, at: now, countdown: countdown, rounding: provider.percentRounding))
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func quotaHelp(_ window: Quota, at now: Date, countdown: ResetCountdown?) -> String {
-        if window.isExpired(at: now) { return window.value(at: now) }
-        let usage = window.usedValue.map { "사용량 \($0)" } ?? "사용량 정보 없음"
-        guard let time = countdown?.text(at: now, onlyWhenVisible: false) else { return usage }
-        return "\(usage) · 남은 시간 \(time)"
+    private func quotaHelp(_ window: Quota, at now: Date, countdown: ResetCountdown?,
+                           rounding: FloatingPointRoundingRule) -> String {
+        let value = window.value(at: now, rounding: rounding)
+        if window.isExpired(at: now) { return value }
+        let remaining = window.remaining == nil ? "남은 한도 정보 없음" : "남은 한도 \(value)"
+        guard let time = countdown?.text(at: now, onlyWhenVisible: false) else { return remaining }
+        return "\(remaining) · 초기화까지 \(time)"
     }
 
-    private func detail(_ window: Quota, source: String?, provider: Provider) -> some View {
+    private func detail(_ window: Quota, account: String, reading: Reading?, provider: Provider) -> some View {
         quotaTimeline(window) { now, countdown in
             let expired = window.isExpired(at: now)
             let color = remainingColor(window.percent, expired: expired)
@@ -1429,13 +1503,29 @@ struct DesktopWidget: View {
                             countdownLabel(visibleCountdown)
                         }
                     }
-                } else if window.isLow || source == "Claude Desktop" {
+                } else if window.isLow || reading?.source == "Claude Desktop" {
                     Text("초기화 시각 없음").font(.system(size: 10)).foregroundStyle(dim)
+                }
+                if let estimate = model.quotaHistory.estimatedDepletion(account: account, reading: reading, window: window, at: now) {
+                    Text("예상 소진 \(estimate.formatted(.dateTime.month().day().hour().minute()))")
+                        .font(.system(size: 10)).foregroundStyle(.orange)
+                        .help("최근 1시간의 사용 속도를 기준으로 추정한 시각")
+                }
+                if window.percent != nil {
+                    let totals = model.quotaHistory.totals(account: account, reading: reading, window: window, at: now)
+                    Text("관측 사용량 · 24시간 \(usageTotal(totals.day)) · 7일 \(usageTotal(totals.week))")
+                        .font(.system(size: 10)).foregroundStyle(dim)
+                        .help("이 위젯이 관측한 같은 한도 기간 내 잔여량 감소분의 합계")
                 }
             }
             .contentShape(Rectangle())
-            .help(quotaHelp(window, at: now, countdown: countdown))
+            .help(quotaHelp(window, at: now, countdown: countdown, rounding: provider.percentRounding))
         }
+    }
+
+    private func usageTotal(_ total: Double?) -> String {
+        guard let total else { return "집계 중" }
+        return "\(total.formatted(.number.precision(.fractionLength(0...1))))%p"
     }
 
     @ViewBuilder
@@ -1523,8 +1613,11 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pinItem: NSMenuItem!
     private var showItem: NSMenuItem!
     private var quotaAlertItem: NSMenuItem!
+    private var quotaAlertStatusItem: NSMenuItem!
     private var requestingNotificationPermission = false
     private var expandedWidth: CGFloat?
+    private var hotKey: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.quotaNotifications.start()
@@ -1549,9 +1642,9 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The panel never activates the app, and AppKit suppresses tooltips in inactive apps by default.
         panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .fullScreenAuxiliary]
         panel.contentMinSize = NSSize(width: Self.minimumExpandedWidth, height: 1)
-        panel.level = .floating
+        panel.level = .statusBar
         panel.setFrameAutosaveName(Self.frameAutosaveName)
 
         let menu = statusMenu
@@ -1559,7 +1652,9 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showItem = menu.addItem(withTitle: "위젯 숨기기", action: #selector(toggleWindow), keyEquivalent: "")
         pinItem = menu.addItem(withTitle: "항상 위에 표시", action: #selector(togglePin), keyEquivalent: "")
         menu.addItem(withTitle: "계정 추가…", action: #selector(addAccount), keyEquivalent: "n")
-        quotaAlertItem = menu.addItem(withTitle: "사용량 알림 (10% 미만 및 5시간 재충전)", action: #selector(toggleQuotaAlerts), keyEquivalent: "")
+        quotaAlertItem = menu.addItem(withTitle: "사용량 및 재충전 알림", action: #selector(toggleQuotaAlerts), keyEquivalent: "")
+        quotaAlertStatusItem = menu.addItem(withTitle: "macOS 알림 상태 확인 중…", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "테스트 알림 보내기", action: #selector(testQuotaAlerts), keyEquivalent: "")
         menu.addItem(withTitle: "사용량 새로고침", action: #selector(refresh), keyEquivalent: "r")
         menu.addItem(.separator())
         menu.addItem(withTitle: "종료", action: #selector(quit), keyEquivalent: "q")
@@ -1580,13 +1675,45 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
                                                           name: NSWorkspace.didWakeNotification, object: nil)
+        registerWidgetHotKey()
         model.refresh()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        if let hotKeyHandler { RemoveEventHandler(hotKeyHandler) }
+    }
+
+    private func registerWidgetHotKey() {
+        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let application = Unmanaged.passUnretained(self).toOpaque()
+        let target = GetApplicationEventTarget()
+        let installed = InstallEventHandler(target, { _, _, context in
+            guard let context else { return OSStatus(eventNotHandledErr) }
+            let app = Unmanaged<WidgetApp>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async { app.toggleWindow() }
+            return noErr
+        }, 1, &event, application, &hotKeyHandler)
+        guard installed == noErr else { return }
+
+        let id = EventHotKeyID(signature: 0x41555747, id: 1) // AUWG
+        let registered = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, target,
+                                             OptionBits(kEventHotKeyExclusive), &hotKey)
+        if registered != noErr, let hotKeyHandler {
+            RemoveEventHandler(hotKeyHandler)
+            self.hotKeyHandler = nil
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
-        showItem.title = panel.isVisible ? "위젯 숨기기" : "위젯 보이기"
+        let title = panel.isVisible ? "위젯 숨기기" : "위젯 보이기"
+        showItem.title = hotKey == nil ? title + " (⌥Space 사용 불가)" : title + "  ⌥Space"
         pinItem.state = model.isPinned ? .on : .off
         quotaAlertItem.state = model.quotaNotifications.isEnabled ? .on : .off
+        Task {
+            quotaAlertStatusItem.title = await model.quotaNotifications.deliveryStatus()
+            menu.update()
+        }
     }
 
     @objc private func statusClicked(_ button: NSStatusBarButton) {
@@ -1603,13 +1730,22 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hidePanel()
             return
         }
-        if let button = statusItem.button, let window = button.window, let screen = window.screen {
-            let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let mouseScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+        let statusWindow = statusItem.button?.window
+        let targetScreen = mouseScreen ?? statusWindow?.screen ?? NSScreen.main
+        if let screen = targetScreen {
             let bounds = screen.visibleFrame
-            let top = min(bounds.maxY, icon.minY) - 4
             let width = min(panel.frame.width, bounds.width)
-            let height = min(panel.frame.height, top - bounds.minY)
-            let left = min(max(bounds.minX, icon.midX - width / 2), bounds.maxX - width)
+            var top = bounds.maxY - 12
+            var left = bounds.maxX - width - 14
+            if let button = statusItem.button, let window = statusWindow, window.screen == screen {
+                let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+                if icon.width > 0 && icon.minY > bounds.midY {
+                    top = min(bounds.maxY, icon.minY) - 4
+                    left = min(max(bounds.minX, icon.midX - width / 2), bounds.maxX - width)
+                }
+            }
+            let height = max(1, min(panel.frame.height, top - bounds.minY))
             panel.setFrame(NSRect(x: left, y: top - height, width: width, height: height), display: false)
         }
         model.refreshRunningAccounts()
@@ -1694,15 +1830,28 @@ final class WidgetApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             defer { requestingNotificationPermission = false }
             if await model.quotaNotifications.enable() {
-                model.quotaNotifications.check(model.data)
+                model.quotaNotifications.check(model.data, removedProfiles: model.removedProfiles)
             } else {
-                let alert = NSAlert()
-                alert.messageText = "사용량 알림을 켤 수 없습니다."
-                alert.informativeText = "시스템 설정 → 알림 → AI 사용량 위젯에서 알림을 허용한 뒤 다시 켜 주세요."
-                NSApp.activate()
-                alert.runModal()
+                showQuotaNotificationError()
             }
         }
+    }
+
+    @objc private func testQuotaAlerts() {
+        guard !requestingNotificationPermission else { return }
+        requestingNotificationPermission = true
+        Task {
+            defer { requestingNotificationPermission = false }
+            if !(await model.quotaNotifications.sendTest()) { showQuotaNotificationError() }
+        }
+    }
+
+    private func showQuotaNotificationError() {
+        let alert = NSAlert()
+        alert.messageText = "사용량 알림을 보낼 수 없습니다."
+        alert.informativeText = "시스템 설정 → 알림 → AI 사용량 위젯에서 알림을 허용하고 다시 시도하세요."
+        NSApp.activate()
+        alert.runModal()
     }
 
     @objc private func didWake(_ notification: Notification) {

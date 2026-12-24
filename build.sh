@@ -46,7 +46,7 @@ xcrun --sdk macosx swiftc "${swift_flags[@]}" \
 
 xcrun --sdk macosx swiftc "${swift_flags[@]}" \
     "$source_dir/ProfileApp.swift" "$source_dir/Widget.swift" "$source_dir/AccountSetup.swift" "$source_dir/AccountLogin.swift" \
-    "${account_sources[@]}" "$source_dir/DuetCredit.swift" "$source_dir/QuotaNotifications.swift" \
+    "${account_sources[@]}" "$source_dir/DuetCredit.swift" "$source_dir/QuotaNotifications.swift" "$source_dir/QuotaHistory.swift" \
     -o "$app_dir/Contents/MacOS/DesktopQuota"
 
 plutil -lint "$app_dir/Contents/Info.plist"
